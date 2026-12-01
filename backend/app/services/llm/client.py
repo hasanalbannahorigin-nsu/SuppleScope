@@ -6,10 +6,13 @@ optional budget and spaced out for free-tier rate limits.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import mimetypes
 import re
 import time
+from pathlib import Path
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -68,6 +71,43 @@ def _strip_fences(text: str) -> str:
     return text
 
 
+# A backslash that is not a JSON escape (e.g. a backslash before a Bangla letter). Gemini sometimes writes these.
+_BAD_ESCAPE = re.compile(r'\\(?![\\"/bfnrtu])')
+
+
+def _validate(schema: type[T], content: str) -> T:
+    """Validate JSON; if it fails only because of stray backslashes, drop them and try once more."""
+    try:
+        return schema.model_validate_json(content)
+    except (ValidationError, ValueError):
+        fixed = _BAD_ESCAPE.sub("", content)
+        if fixed == content:
+            raise
+        return schema.model_validate_json(fixed)
+
+
+def image_part(path: Path) -> dict:
+    """An OpenAI-style image content part with the image inlined as a data URL."""
+    mime = mimetypes.guess_type(str(path))[0] or "image/png"
+    if path.suffix.lower() == ".webp":
+        mime = "image/webp"
+    data = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+
+
+def _gemini_parts(content) -> list[dict]:
+    if isinstance(content, str):
+        return [{"text": content}]
+    parts = []
+    for item in content:
+        if item.get("type") == "image_url":
+            head, data = item["image_url"]["url"].split(",", 1)
+            parts.append({"inline_data": {"mime_type": head.removeprefix("data:").split(";")[0], "data": data}})
+        else:
+            parts.append({"text": item.get("text", "")})
+    return parts
+
+
 class _Msg:
     def __init__(self, content: str) -> None:
         self.content = content
@@ -106,7 +146,7 @@ class GeminiNativeClient:
     def create(self, *, model: str, messages: list[dict], temperature: float = 0, response_format=None, **_) -> _Reply:
         system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
         contents = [
-            {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
+            {"role": "model" if m["role"] == "assistant" else "user", "parts": _gemini_parts(m["content"])}
             for m in messages if m["role"] != "system"
         ]
         body: dict = {"contents": contents, "generationConfig": {"temperature": temperature}}
@@ -178,11 +218,19 @@ class OpenAICompatibleLlm:
         raise LlmError("unreachable")
 
     def parse(self, system: str, user: str, schema: type[T], *, counter: CallCounter | None = None) -> T:
+        return self._parse(system, user, schema, counter=counter)
+
+    def parse_image(self, system: str, user: str, image: Path, schema: type[T], *,
+                    counter: CallCounter | None = None) -> T:
+        """Like parse, with one image sent along (the model must accept images, as Gemini Flash does)."""
+        return self._parse(system, user, schema, counter=counter, image=image)
+
+    def _parse(self, system: str, user: str, schema: type[T], *, counter: CallCounter | None = None,
+               image: Path | None = None) -> T:
         schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
-        messages = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": f"{user}\n\nReply with ONE JSON object only, matching this JSON schema:\n{schema_json}"},
-        ]
+        text = f"{user}\n\nReply with ONE JSON object only, matching this JSON schema:\n{schema_json}"
+        first = [{"type": "text", "text": text}, image_part(image)] if image is not None else text
+        messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
         for attempt in range(2):
             if counter is not None:
                 counter.charge_llm()
@@ -190,7 +238,7 @@ class OpenAICompatibleLlm:
             response = self._create(messages)
             content = _strip_fences(response.choices[0].message.content or "")
             try:
-                return schema.model_validate_json(content)
+                return _validate(schema, content)
             except (ValidationError, ValueError) as exc:
                 if attempt:
                     raise LlmError(f"LLM reply does not fit {schema.__name__}: {exc}") from exc

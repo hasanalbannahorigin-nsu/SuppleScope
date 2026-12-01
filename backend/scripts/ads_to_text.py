@@ -1,13 +1,18 @@
 """Turn a folder of collected ad screenshots into text, claims and (optionally) research dossiers.
 
     cd backend
-    python scripts/ads_to_text.py D:\\CSE499\\ads_raw              # OCR + claim extraction for every new ad
+    python scripts/ads_to_text.py D:\\CSE499\\ads_raw              # read the text + extract claims for every new ad
     python scripts/ads_to_text.py D:\\CSE499\\ads_raw --research   # also the research agent (about 20 Gemini calls an ad)
     python scripts/ads_to_text.py D:\\CSE499\\ads_raw --limit 20   # stop after 20 new ads
+    python scripts/ads_to_text.py D:\\CSE499\\ads_raw --reader ocr # read with Tesseract/EasyOCR instead of Gemini
 
-Files are named by Meta Ad Library ID: 1234567890123456.png, or 1234567890123456_1.png, _2.png ... for the cards of
-one ad (read as one ad, in card order). Results go to <folder>\\out (or --out), one set of files per ad:
-  <id>_ocr.txt              the OCR text
+By default Gemini reads the text of each picture (one call a picture): Tesseract misses many lines of designed
+ads. The Tesseract text is still saved next to it (<id>_tesseract.txt) so the two can be compared.
+
+Files are named by ad ID (a Meta Ad Library ID, or your own such as g001; no "_" inside the ID): 1234567890123456.png,
+or 1234567890123456_1.png, _2.png ... for the cards of one ad (read as one ad, in card order). Results go to <folder>\\out (or --out), one set of files per ad:
+  <id>_ocr.txt              the text that was read (the extractor uses this)
+  <id>_tesseract.txt        the Tesseract text, for comparison (with the default Gemini reader)
   <id>_ad_extraction.json   product, ingredients and claims (each quoted from the ad)
   <id>_dossier.json         research dossier (with --research); export_verifier_inputs.py --dossiers <out> reads these
   summary.csv               one row per ad, rewritten after every ad
@@ -33,7 +38,7 @@ from app.services.llm.client import QuotaExhausted, llm_from_settings  # noqa: E
 from app.services.ocr.document import build_ocr_document  # noqa: E402
 
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp"}
-FIELDS = ["ad_id", "images", "ocr_chars", "product", "claims", "ingredients", "rejected", "research", "status", "seconds", "error"]
+FIELDS = ["ad_id", "images", "reader", "ocr_chars", "product", "claims", "ingredients", "rejected", "research", "status", "seconds", "error"]
 
 
 def group_images(folder: Path) -> dict[str, list[Path]]:
@@ -61,6 +66,18 @@ def ocr_ad(ad_id: str, images: list[Path], ocr=None):
     return build_ocr_document(ad_id=ad_id, media_type="image", ocr_rows=rows)
 
 
+def read_ad(ad_id: str, images: list[Path], llm, ocr=None):
+    """Gemini copies the printed text, one segment per card. Tesseract text is kept for comparison."""
+    from app.services.ocr.llm_reader import read_image_text
+
+    rows = [read_image_text(llm, p) for p in images]
+    try:
+        check = ocr_ad(ad_id, images, ocr).full_text
+    except Exception as exc:  # Tesseract missing or failing must not stop the run
+        check = f"[Tesseract failed: {exc}]"
+    return build_ocr_document(ad_id=ad_id, media_type="image", ocr_rows=rows), check
+
+
 def read_summary(path: Path) -> dict[str, dict]:
     if not path.exists():
         return {}
@@ -81,22 +98,28 @@ def is_done(out: Path, ad_id: str, research: bool) -> bool:
     return not research or (out / f"{ad_id}_dossier.json").exists()
 
 
-def process(ad_id: str, images: list[Path], out: Path, *, llm, research: bool, ocr=None, research_fn=None) -> dict:
+def process(ad_id: str, images: list[Path], out: Path, *, llm, research: bool, ocr=None, research_fn=None,
+            reader: str = "gemini") -> dict:
     """Returns the summary row. Raises QuotaExhausted when the Gemini daily limit stops the work."""
     t0 = time.time()
-    row = {"ad_id": ad_id, "images": len(images), "research": "", "error": ""}
+    row = {"ad_id": ad_id, "images": len(images), "reader": reader, "research": "", "error": ""}
     ext_path = out / f"{ad_id}_ad_extraction.json"
     if ext_path.exists():
         ad = AdExtraction.model_validate_json(ext_path.read_text(encoding="utf-8"))
         row["ocr_chars"] = len((out / f"{ad_id}_ocr.txt").read_text(encoding="utf-8")) if (out / f"{ad_id}_ocr.txt").exists() else ""
     else:
-        doc = ocr_ad(ad_id, images, ocr)
+        if reader == "gemini":
+            doc, check = read_ad(ad_id, images, llm, ocr)  # QuotaExhausted goes to the caller
+            (out / f"{ad_id}_tesseract.txt").write_text(check, encoding="utf-8")
+        else:
+            doc = ocr_ad(ad_id, images, ocr)
         (out / f"{ad_id}_ocr.txt").write_text(doc.full_text, encoding="utf-8")
         row["ocr_chars"] = len(doc.full_text)
         if not doc.full_text.strip():
             row.update(status="no text read", seconds=round(time.time() - t0, 1))
             return row
-        ad = GroundedExtractor(llm).run(doc).extraction  # QuotaExhausted goes to the caller
+        # Gemini's copy needs no OCR clean-up call; Tesseract text does.
+        ad = GroundedExtractor(llm, clean=reader != "gemini").run(doc).extraction  # QuotaExhausted goes to the caller
         ext_path.write_text(ad.model_dump_json(indent=2), encoding="utf-8")
     row.update(product=ad.product_name.value if ad.product_name else "", claims=len(ad.claims),
                ingredients=len(ad.ingredients), rejected=len(ad.rejected))
@@ -118,6 +141,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out", type=Path, help="Output folder (default: <folder>/out)")
     ap.add_argument("--research", action="store_true", help="Also run the research agent (about 20 Gemini calls an ad)")
     ap.add_argument("--limit", type=int, default=0, help="Stop after this many new ads (0 = all)")
+    ap.add_argument("--reader", choices=["gemini", "ocr"], default="gemini",
+                    help="gemini (default): Gemini copies the printed text; ocr: Tesseract/EasyOCR")
     args = ap.parse_args(argv)
 
     if not args.folder.is_dir():
@@ -141,7 +166,7 @@ def main(argv: list[str] | None = None) -> None:
     for n, ad_id in enumerate(todo, start=1):
         print(f"[{n}/{len(todo)}] {ad_id} ({len(ads[ad_id])} image(s))", flush=True)
         try:
-            row = process(ad_id, ads[ad_id], out, llm=llm, research=args.research)
+            row = process(ad_id, ads[ad_id], out, llm=llm, research=args.research, reader=args.reader)
         except QuotaExhausted as exc:
             print(f"\nStopped: {exc}\nEverything done so far is saved. Run the same command again after the reset.")
             break
