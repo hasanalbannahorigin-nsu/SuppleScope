@@ -5,6 +5,7 @@
     python scripts/ads_to_text.py D:\\CSE499\\ads_raw --research   # also the research agent (about 20 Gemini calls an ad)
     python scripts/ads_to_text.py D:\\CSE499\\ads_raw --limit 20   # stop after 20 new ads
     python scripts/ads_to_text.py D:\\CSE499\\ads_raw --reader ocr # read with Tesseract/EasyOCR instead of Gemini
+    python scripts/ads_to_text.py D:\\CSE499\\ads_raw --reader vlm # read with our own VLM (VLM_* in .env, e.g. Ollama)
 
 By default Gemini reads the text of each picture (one call a picture): Tesseract misses many lines of designed
 ads. The Tesseract text is still saved next to it (<id>_tesseract.txt) so the two can be compared.
@@ -32,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from app.config import get_settings  # noqa: E402
 from app.schemas.research.ad_extraction import AdExtraction  # noqa: E402
 from app.services.extraction.grounded import GroundedExtractor  # noqa: E402
 from app.services.llm.client import QuotaExhausted, llm_from_settings  # noqa: E402
@@ -66,11 +68,15 @@ def ocr_ad(ad_id: str, images: list[Path], ocr=None):
     return build_ocr_document(ad_id=ad_id, media_type="image", ocr_rows=rows)
 
 
-def read_ad(ad_id: str, images: list[Path], llm, ocr=None):
-    """Gemini copies the printed text, one segment per card. Tesseract text is kept for comparison."""
-    from app.services.ocr.llm_reader import read_image_text
+def read_ad(ad_id: str, images: list[Path], llm, ocr=None, vlm=None):
+    """Gemini (or our own VLM, when given) copies the printed text, one segment per card.
+    Tesseract text is kept for comparison."""
+    if vlm is not None:
+        rows = [vlm.read(p) for p in images]
+    else:
+        from app.services.ocr.llm_reader import read_image_text
 
-    rows = [read_image_text(llm, p) for p in images]
+        rows = [read_image_text(llm, p) for p in images]
     try:
         check = ocr_ad(ad_id, images, ocr).full_text
     except Exception as exc:  # Tesseract missing or failing must not stop the run
@@ -99,7 +105,7 @@ def is_done(out: Path, ad_id: str, research: bool) -> bool:
 
 
 def process(ad_id: str, images: list[Path], out: Path, *, llm, research: bool, ocr=None, research_fn=None,
-            reader: str = "gemini") -> dict:
+            reader: str = "gemini", vlm=None) -> dict:
     """Returns the summary row. Raises QuotaExhausted when the Gemini daily limit stops the work."""
     t0 = time.time()
     row = {"ad_id": ad_id, "images": len(images), "reader": reader, "research": "", "error": ""}
@@ -108,8 +114,11 @@ def process(ad_id: str, images: list[Path], out: Path, *, llm, research: bool, o
         ad = AdExtraction.model_validate_json(ext_path.read_text(encoding="utf-8"))
         row["ocr_chars"] = len((out / f"{ad_id}_ocr.txt").read_text(encoding="utf-8")) if (out / f"{ad_id}_ocr.txt").exists() else ""
     else:
-        if reader == "gemini":
-            doc, check = read_ad(ad_id, images, llm, ocr)  # QuotaExhausted goes to the caller
+        if reader in ("gemini", "vlm"):
+            if reader == "vlm" and vlm is None:
+                from app.services.ocr.vlm_reader import vlm_from_settings
+                vlm = vlm_from_settings()
+            doc, check = read_ad(ad_id, images, llm, ocr, vlm if reader == "vlm" else None)  # QuotaExhausted goes to the caller
             (out / f"{ad_id}_tesseract.txt").write_text(check, encoding="utf-8")
         else:
             doc = ocr_ad(ad_id, images, ocr)
@@ -118,8 +127,8 @@ def process(ad_id: str, images: list[Path], out: Path, *, llm, research: bool, o
         if not doc.full_text.strip():
             row.update(status="no text read", seconds=round(time.time() - t0, 1))
             return row
-        # Gemini's copy needs no OCR clean-up call; Tesseract text does.
-        ad = GroundedExtractor(llm, clean=reader != "gemini").run(doc).extraction  # QuotaExhausted goes to the caller
+        # A vision model's copy needs no OCR clean-up call; Tesseract text does.
+        ad = GroundedExtractor(llm, clean=reader == "ocr").run(doc).extraction  # QuotaExhausted goes to the caller
         ext_path.write_text(ad.model_dump_json(indent=2), encoding="utf-8")
     row.update(product=ad.product_name.value if ad.product_name else "", claims=len(ad.claims),
                ingredients=len(ad.ingredients), rejected=len(ad.rejected))
@@ -141,8 +150,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out", type=Path, help="Output folder (default: <folder>/out)")
     ap.add_argument("--research", action="store_true", help="Also run the research agent (about 20 Gemini calls an ad)")
     ap.add_argument("--limit", type=int, default=0, help="Stop after this many new ads (0 = all)")
-    ap.add_argument("--reader", choices=["gemini", "ocr"], default="gemini",
-                    help="gemini (default): Gemini copies the printed text; ocr: Tesseract/EasyOCR")
+    ap.add_argument("--reader", choices=["gemini", "vlm", "ocr"], default="gemini",
+                    help="gemini (default): Gemini copies the printed text; vlm: our own vision-language model "
+                         "(VLM_BASE_URL / VLM_MODEL / VLM_PROMPT in .env); ocr: Tesseract/EasyOCR")
     args = ap.parse_args(argv)
 
     if not args.folder.is_dir():
@@ -153,6 +163,11 @@ def main(argv: list[str] | None = None) -> None:
     llm = llm_from_settings()
     if llm is None:
         sys.exit("Set LLM_API_KEY / LLM_BASE_URL / LLM_MODEL in .env first (free Gemini works; see .env.example).")
+    vlm = None
+    if args.reader == "vlm":
+        from app.services.ocr.vlm_reader import vlm_from_settings
+        vlm = vlm_from_settings()
+        print(f"Reading pictures with {vlm.model} at {get_settings().vlm_base_url} (prompt: {vlm.style})", flush=True)
     out = args.out or args.folder / "out"
     out.mkdir(parents=True, exist_ok=True)
     summary_path = out / "summary.csv"
@@ -166,7 +181,7 @@ def main(argv: list[str] | None = None) -> None:
     for n, ad_id in enumerate(todo, start=1):
         print(f"[{n}/{len(todo)}] {ad_id} ({len(ads[ad_id])} image(s))", flush=True)
         try:
-            row = process(ad_id, ads[ad_id], out, llm=llm, research=args.research, reader=args.reader)
+            row = process(ad_id, ads[ad_id], out, llm=llm, research=args.research, reader=args.reader, vlm=vlm)
         except QuotaExhausted as exc:
             print(f"\nStopped: {exc}\nEverything done so far is saved. Run the same command again after the reset.")
             break

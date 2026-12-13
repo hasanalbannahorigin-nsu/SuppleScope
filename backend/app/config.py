@@ -73,6 +73,16 @@ class Settings(BaseSettings):
     # Free LLM tiers limit requests per minute; wait this long between LLM calls.
     llm_min_seconds_between_calls: float = 4.0
     llm_timeout_seconds: float = 120.0
+
+    # ---- Self-hosted vision-language model (VLM) that reads ad pictures -----------------------
+    # Any OpenAI-compatible server: Ollama on the laptop (default below) or vLLM on a Colab/Kaggle GPU.
+    # VLM_PROMPT: transcribe (general VLMs: Qwen3-VL, Gemma 4, MiniCPM-V) | paddleocr_vl | nemotron_parse
+    vlm_base_url: str = "http://localhost:11434/v1"
+    vlm_api_key: str = "ollama"
+    vlm_model: str = "qwen3-vl:4b"
+    vlm_prompt: str = "transcribe"
+    vlm_timeout_seconds: float = 600.0
+    vlm_max_tokens: int = 4096
     banglabert_model_name: str = "csebuetnlp/banglabert"
 
     # ---- completed stack (see docs/STACK_COMPLETION.md) ----------------------------------

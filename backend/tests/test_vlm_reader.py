@@ -1,0 +1,116 @@
+"""Self-hosted VLM reader: prompts per model, reply clean-up, ads_to_text --reader vlm, compare_readers scores."""
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.ocr.vlm_reader import NEMOTRON_PROMPT, VlmReader, clean_reply
+
+
+class FakeClient:
+    def __init__(self, reply):
+        self.reply, self.sent = reply, []
+        self.chat = self
+        self.completions = self
+
+    def create(self, **kw):
+        self.sent.append(kw)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.reply))])
+
+
+@pytest.fixture
+def img(tmp_path):
+    p = tmp_path / "g001.png"
+    p.write_bytes(b"\x89PNG fake")
+    return p
+
+
+def test_transcribe_sends_image_and_cleans_reply(img):
+    client = FakeClient("Here is the text:\n```\n## ডায়াবেটিস নিয়ন্ত্রণ করে\n- **১০০% প্রাকৃতিক**\n\n```")
+    out = VlmReader(base_url="x", api_key="", model="qwen3-vl:8b", client=client).read(img)
+    assert out.cleaned_text == "ডায়াবেটিস নিয়ন্ত্রণ করে\n১০০% প্রাকৃতিক"
+    content = client.sent[0]["messages"][0]["content"]
+    assert content[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert client.sent[0]["temperature"] == 0
+    assert out.provider == "vlm" and out.extra["model"] == "qwen3-vl:8b"
+
+
+def test_nemotron_prompt_and_tags_removed(img):
+    reply = "<x_0.1><y_0.2>ওজন কমায়<x_0.5><y_0.3><class_Text><x_0.1><y_0.4>চুল পড়া কমায়<x_0.9><y_0.5><class_Title>"
+    client = FakeClient(reply)
+    out = VlmReader(base_url="x", api_key="", model="nvidia/NVIDIA-Nemotron-Parse-2.0", style="nemotron_parse",
+                    client=client).read(img)
+    assert out.cleaned_text == "ওজন কমায়\nচুল পড়া কমায়"
+    assert client.sent[0]["messages"][0]["content"][1]["text"] == NEMOTRON_PROMPT
+
+
+def test_paddle_prompt(img):
+    client = FakeClient("ওজন কমায়")
+    VlmReader(base_url="x", api_key="", model="PaddleOCR-VL-1.5", style="paddleocr_vl", client=client).read(img)
+    assert client.sent[0]["messages"][0]["content"][1]["text"] == "OCR:"
+
+
+def test_unknown_prompt_style():
+    with pytest.raises(ValueError):
+        VlmReader(base_url="x", api_key="", model="m", style="json", client=FakeClient(""))
+
+
+def test_markdown_table_rows_become_text():
+    assert clean_reply("| উপাদান | পরিমাণ |\n|---|---|\n| যষ্টিমধু | ৫ গ্রাম |", "transcribe") == \
+        "উপাদান পরিমাণ\nযষ্টিমধু ৫ গ্রাম"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_ads_to_text_reads_with_vlm(tmp_path, monkeypatch):
+    mod = _load("ads_to_text")
+    (tmp_path / "g001.png").write_text("x", encoding="utf-8")
+
+    class Vlm:
+        model = "qwen3-vl:4b"
+
+        def read(self, p):
+            from app.services.ocr.base import OcrOutput
+            return OcrOutput(provider="vlm", raw_text="ওজন কমায়", cleaned_text="ওজন কমায়", average_confidence=None)
+
+    class Llm:
+        model = "fake"
+
+        def parse(self, system, user, schema, *, counter=None):
+            assert schema.__name__ != "_Cleaned"  # no OCR clean-up call for a vision model's copy
+            return schema.model_validate({"claims": [{"text": "ওজন কমায়", "claim_type": "TREATMENT", "evidence": "ওজন কমায়"}]})
+
+    monkeypatch.setattr(mod, "ocr_ad", lambda *a, **k: SimpleNamespace(full_text="tess"))
+    out = tmp_path / "out"
+    out.mkdir()
+    row = mod.process("g001", [tmp_path / "g001.png"], out, llm=Llm(), research=False, reader="vlm", vlm=Vlm())
+    assert row["status"] == "done" and row["claims"] == 1
+    assert (out / "g001_ocr.txt").read_text(encoding="utf-8") == "ওজন কমায়"
+    assert (out / "g001_tesseract.txt").read_text(encoding="utf-8") == "tess"
+
+
+def test_compare_readers_scores_gold_text_and_texts_folder(tmp_path):
+    mod = _load("compare_readers")
+    gold = mod.load_gold()
+    g = gold["r01_saduri"]
+    perfect = mod.score(g, "\n".join(g["transcript_lines"]))
+    assert perfect["cer"] == 0 and perfect["word_recall"] == 1 and perfect["claim_recall"] == 1
+    half = mod.score(g, "\n".join(g["transcript_lines"][:6]))
+    assert half["word_precision"] == 1 and half["word_recall"] < 0.6 and half["claim_recall"] < 1
+    assert mod.score(g, "")["claim_recall"] == 0
+
+    texts = tmp_path / "texts" / "paddleocr-vl-1.5"
+    texts.mkdir(parents=True)
+    (texts / "r01_saduri.txt").write_text("\n".join(g["transcript_lines"]), encoding="utf-8")
+    (texts / "seconds.json").write_text('{"r01_saduri": 2.5}', encoding="utf-8")
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    mod.main([str(imgs), "--readers", "none", "--texts", str(tmp_path / "texts")])
+    summary = (imgs / "reader_compare" / "summary.md").read_text(encoding="utf-8")
+    assert "| paddleocr-vl-1.5 | 1/1 | 0.000 |" in summary and "| 2.5 |" in summary
