@@ -182,20 +182,24 @@ def summarise(rows: list[dict]) -> str:
         for k in keys:
             vals = [float(r[k]) for r in ok if r.get(k) not in ("", None)]
             means[k] = statistics.mean(vals) if vals else float("nan")
+        cers = [float(r["cer"]) for r in ok if r.get("cer") not in ("", None)]
+        means["cer_median"] = statistics.median(cers) if cers else float("nan")
         secs = [float(r["seconds"]) for r in ok if r.get("seconds") not in ("", None)]
         table.append((reader, len(ok), len(rs), means, statistics.mean(secs) if secs else None))
     def nan_last(x, sign=1):
         return sign * x if x == x else float("inf")
 
-    table.sort(key=lambda t: (nan_last(t[3]["claim_recall"], -1), nan_last(t[3]["cer"])))
+    # best first: claim recall where there is claim gold, then median CER (one looping ad can wreck a mean)
+    table.sort(key=lambda t: (nan_last(t[3]["claim_recall"], -1), nan_last(t[3]["cer_median"])))
 
     def f(x):
         return f"{x:.3f}" if x == x else "-"
 
-    lines = ["| Reader | Ads | CER | WER | Word recall | Word precision | Claim recall | Sec/ad |",
-             "|---|---|---|---|---|---|---|---|"]
+    lines = ["| Reader | Ads | CER median | CER mean | WER | Word recall | Word precision | Claim recall | Sec/ad |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for reader, n_ok, n, m, sec in table:
-        lines.append(f"| {reader} | {n_ok}/{n} | {f(m['cer'])} | {f(m['wer'])} | {f(m['word_recall'])} | "
+        lines.append(f"| {reader} | {n_ok}/{n} | {f(m['cer_median'])} | {f(m['cer'])} | {f(m['wer'])} | "
+                     f"{f(m['word_recall'])} | "
                      f"{f(m['word_precision'])} | {f(m['claim_recall'])} | {'' if sec is None else f'{sec:.1f}'} |")
     return "\n".join(lines)
 
@@ -211,6 +215,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--vlm-label", default="", help="Name for the vlm reader in the table, e.g. qwen3-vl-8b-ollama")
     ap.add_argument("--texts", type=Path, help="Folder of <reader>/<ad_id>.txt made elsewhere (Colab notebook)")
     ap.add_argument("--out", type=Path, help="Output folder (default: <images>/reader_compare)")
+    ap.add_argument("--drop", action="append", default=[], help="Remove this reader's rows from results.csv")
     args = ap.parse_args(argv)
 
     gold = load_gold()
@@ -236,7 +241,7 @@ def main(argv: list[str] | None = None) -> None:
         (out / safe(reader)).mkdir(exist_ok=True)
         for ad_id, paths in images.items():
             t0 = time.time()
-            row = {"reader": reader, "ad_id": ad_id, "error": ""}
+            row = {"reader": reader, "ad_id": ad_id, "error": "", "gold": gold[ad_id].get("source", "json")}
             try:
                 text = "\n".join(fn(p) for p in paths)
                 row["seconds"] = round(time.time() - t0, 1)
@@ -265,7 +270,7 @@ def main(argv: list[str] | None = None) -> None:
                 rows.append({"reader": sub.name, "ad_id": ad_id, "error": "", "seconds": secs,
                              **score(gold[ad_id], text)})
 
-    if not rows:
+    if not rows and not args.drop:
         sys.exit("Nothing to score.")
     # keep earlier runs' readers (e.g. another Ollama model), replacing only the readers scored now
     results = out / "results.csv"
@@ -273,6 +278,7 @@ def main(argv: list[str] | None = None) -> None:
         now = {r["reader"] for r in rows}
         with results.open(encoding="utf-8-sig", newline="") as fh:
             rows = [r for r in csv.DictReader(fh) if r["reader"] not in now] + rows
+    rows = [r for r in rows if r["reader"] not in set(args.drop)]
     with results.open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=FIELDS, extrasaction="ignore")
         w.writeheader()

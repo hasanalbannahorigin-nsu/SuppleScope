@@ -77,7 +77,28 @@ def clean_reply(text: str, style: str) -> str:
         if not lines and _PREAMBLE.match(line):
             continue
         lines.append(re.sub(r"\s{2,}", " ", line))
-    return "\n".join(lines)
+    return "\n".join(collapse_loops(lines))
+
+
+MAX_LINES = 150  # far more than any ad prints; a longer reply is a generation loop
+_REPEAT_IN_LINE = re.compile(r"(\S.{1,60}?)(?:\s*\1){3,}")
+
+
+def collapse_loops(lines: list[str], max_same: int = 3) -> list[str]:
+    """Cut the runaway repetition small VLMs fall into: a phrase repeated 4+ times inside a line is kept once,
+    a line seen more than max_same times is dropped after that, and the reply stops at MAX_LINES lines.
+    Real ads repeat a name a few times (box, bottle, footer), so up to max_same copies are kept."""
+    seen: dict[str, int] = {}
+    out = []
+    for line in lines:
+        line = _REPEAT_IN_LINE.sub(r"\1", line)
+        seen[line] = seen.get(line, 0) + 1
+        if seen[line] > max_same:
+            continue
+        out.append(line)
+        if len(out) >= MAX_LINES:
+            break
+    return out
 
 
 class VlmReader:
@@ -90,12 +111,13 @@ class VlmReader:
 
     def __init__(self, *, base_url: str, api_key: str, model: str, style: str = "transcribe",
                  timeout: float = 600.0, max_tokens: int = 4096, reasoning_effort: str = "none",
-                 api: str = "auto", max_image_side: int = 1600, client=None, http=None) -> None:
+                 api: str = "auto", max_image_side: int = 1600, repeat_penalty: float = 1.15,
+                 client=None, http=None) -> None:
         if style not in STYLES:
             raise ValueError(f"VLM_PROMPT must be one of {', '.join(STYLES)}, not {style!r}")
         self.model, self.style, self.max_tokens = model, style, max_tokens
         self.reasoning_effort = reasoning_effort.strip()
-        self.base_url, self.max_image_side = base_url, max_image_side
+        self.base_url, self.max_image_side, self.repeat_penalty = base_url, max_image_side, repeat_penalty
         self.api = ("ollama" if is_ollama(base_url) else "openai") if api == "auto" else api
         if self.api not in ("ollama", "openai"):
             raise ValueError(f"VLM_API must be auto, ollama or openai, not {api!r}")
@@ -129,7 +151,8 @@ class VlmReader:
             "model": self.model, "stream": False, "think": False,
             "messages": [{"role": "user", "content": self.prompt,
                           "images": [image_b64(Path(path), self.max_image_side)]}],
-            "options": {"temperature": 0, "num_predict": self.max_tokens},
+            "options": {"temperature": 0, "num_predict": self.max_tokens, "repeat_penalty": self.repeat_penalty,
+                        "repeat_last_n": 256},
         }
         url = self._ollama_root() + "/api/chat"
         try:
@@ -195,7 +218,8 @@ def vlm_from_settings() -> VlmReader:
     s = get_settings()
     return VlmReader(base_url=s.vlm_base_url, api_key=s.vlm_api_key, model=s.vlm_model, style=s.vlm_prompt,
                      timeout=s.vlm_timeout_seconds, max_tokens=s.vlm_max_tokens,
-                     reasoning_effort=s.vlm_reasoning_effort, api=s.vlm_api, max_image_side=s.vlm_max_image_side)
+                     reasoning_effort=s.vlm_reasoning_effort, api=s.vlm_api, max_image_side=s.vlm_max_image_side,
+                     repeat_penalty=s.vlm_repeat_penalty)
 
 
 class VlmOcrProvider(OcrProvider):

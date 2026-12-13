@@ -115,7 +115,7 @@ def test_compare_readers_scores_gold_text_and_texts_folder(tmp_path):
     imgs.mkdir()
     mod.main([str(imgs), "--readers", "none", "--texts", str(tmp_path / "texts")])
     summary = (imgs / "reader_compare" / "summary.md").read_text(encoding="utf-8")
-    assert "| paddleocr-vl-1.5 | 1/1 | 0.000 |" in summary and "| 2.5 |" in summary
+    assert "| paddleocr-vl-1.5 | 1/1 | 0.000 | 0.000 |" in summary and "| 2.5 |" in summary
 
 
 def test_compare_readers_typed_gold_dir_with_cards(tmp_path):
@@ -151,7 +151,7 @@ def test_compare_readers_typed_gold_dir_with_cards(tmp_path):
     out = pics / "reader_compare"
     summary = (out / "summary.md").read_text(encoding="utf-8")
     assert "### Typed gold ads (text only)" in summary
-    assert "| qwen3-vl-8b | 1/1 | 0.000 | 0.000 | 1.000 | 1.000 | - | 5.0 |" in summary
+    assert "| qwen3-vl-8b | 1/1 | 0.000 | 0.000 | 0.000 | 1.000 | 1.000 | - | 5.0 |" in summary
     assert "| qwen3-vl-8b | 2/2 | 0.000 |" in summary
 
 
@@ -234,3 +234,40 @@ def test_image_is_shrunk_to_max_side(img):
     from PIL import Image
     im = Image.open(io.BytesIO(base64.b64decode(image_b64(img, 1600))))
     assert im.size == (1600, 533)
+
+
+def test_runaway_repetition_is_cut():
+    from app.services.ocr.vlm_reader import MAX_LINES, collapse_loops
+
+    looping = ["Dibedex"] * 2 + ["ওজন কমায় ওজন কমায় ওজন কমায় ওজন কমায় ওজন কমায়"] + ["ZS DISTRIBUTION"] * 40
+    out = collapse_loops(looping)
+    assert out.count("Dibedex") == 2 and out.count("ZS DISTRIBUTION") == 3
+    assert "ওজন কমায়" in out
+    assert len(collapse_loops([f"line {i}" for i in range(500)])) == MAX_LINES
+
+
+def test_ollama_sends_repeat_penalty(img):
+    http = FakeHttp([(200, {"message": {"content": "ওজন কমায়"}})])
+    VlmReader(base_url="http://localhost:11434", api_key="", model="m", http=http).read(img)
+    assert http.sent[0][1]["options"]["repeat_penalty"] == 1.15
+
+
+def test_median_and_drop(tmp_path):
+    mod = _load("compare_readers")
+    rows = [{"reader": "a", "ad_id": f"g{i}", "error": "", "cer": c, "wer": c, "word_recall": 1, "word_precision": 1,
+             "claim_recall": "", "seconds": 1} for i, c in enumerate([0.1, 0.2, 54.0])]
+    table = mod.summarise(rows)
+    assert "| a | 3/3 | 0.200 | 18.100 |" in table
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    (gold_dir / "g001.txt").write_text("ওজন কমায়", encoding="utf-8")
+    texts = tmp_path / "texts"
+    for name in ("keep", "old"):
+        (texts / name).mkdir(parents=True)
+        (texts / name / "g001.txt").write_text("ওজন কমায়", encoding="utf-8")
+    imgs = tmp_path / "imgs"
+    imgs.mkdir()
+    mod.main([str(imgs), "--readers", "none", "--gold-dir", str(gold_dir), "--texts", str(texts)])
+    mod.main([str(imgs), "--readers", "none", "--gold-dir", str(gold_dir), "--drop", "old"])
+    summary = (imgs / "reader_compare" / "summary.md").read_text(encoding="utf-8")
+    assert "| keep |" in summary and "| old |" not in summary

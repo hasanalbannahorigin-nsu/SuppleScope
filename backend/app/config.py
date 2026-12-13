@@ -82,7 +82,7 @@ class Settings(BaseSettings):
     vlm_model: str = "qwen3-vl:4b"
     vlm_prompt: str = "transcribe"
     vlm_timeout_seconds: float = 600.0
-    vlm_max_tokens: int = 4096
+    vlm_max_tokens: int = 3072
     # Thinking models (Qwen3-VL on Ollama) can spend every token on hidden reasoning and return no text.
     # "none" asks the server to switch thinking off; empty = send nothing (server default).
     vlm_reasoning_effort: str = "none"
@@ -90,6 +90,8 @@ class Settings(BaseSettings):
     vlm_api: str = "auto"
     # pictures are re-encoded as PNG and shrunk to this many pixels on the long side (0 = keep size)
     vlm_max_image_side: int = 1600
+    # Ollama repeat_penalty: stops small models looping on one line (1.0 = off)
+    vlm_repeat_penalty: float = 1.15
     banglabert_model_name: str = "csebuetnlp/banglabert"
 
     # ---- completed stack (see docs/STACK_COMPLETION.md) ----------------------------------
