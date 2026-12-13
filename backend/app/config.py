@@ -86,6 +86,10 @@ class Settings(BaseSettings):
     # Thinking models (Qwen3-VL on Ollama) can spend every token on hidden reasoning and return no text.
     # "none" asks the server to switch thinking off; empty = send nothing (server default).
     vlm_reasoning_effort: str = "none"
+    # auto = Ollama's own API for an Ollama address (thinking off, picture in "images"), else OpenAI chat API
+    vlm_api: str = "auto"
+    # pictures are re-encoded as PNG and shrunk to this many pixels on the long side (0 = keep size)
+    vlm_max_image_side: int = 1600
     banglabert_model_name: str = "csebuetnlp/banglabert"
 
     # ---- completed stack (see docs/STACK_COMPLETION.md) ----------------------------------

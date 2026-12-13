@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services.ocr.vlm_reader import NEMOTRON_PROMPT, VlmReader, clean_reply
+from app.services.ocr.vlm_reader import NEMOTRON_PROMPT, VlmReader, clean_reply, image_b64
 
 
 class FakeClient:
@@ -21,8 +21,10 @@ class FakeClient:
 
 @pytest.fixture
 def img(tmp_path):
-    p = tmp_path / "g001.png"
-    p.write_bytes(b"\x89PNG fake")
+    from PIL import Image
+
+    p = tmp_path / "g001.webp"
+    Image.new("RGB", (3000, 1000), "white").save(p)
     return p
 
 
@@ -190,3 +192,45 @@ def test_readme_in_gold_dir_is_skipped(tmp_path):
     (tmp_path / "README.txt").write_text("drafts", encoding="utf-8")
     (tmp_path / "g001.txt").write_text("ওজন কমায়", encoding="utf-8")
     assert list(mod.load_gold_dir(tmp_path)) == ["g001"]
+
+
+class FakeHttp:
+    def __init__(self, replies):
+        self.replies, self.sent = list(replies), []
+
+    def post(self, url, json):
+        self.sent.append((url, json))
+        status, data = self.replies.pop(0)
+        return SimpleNamespace(status_code=status, text=str(data), json=lambda: data)
+
+
+def test_ollama_native_api_turns_thinking_off_and_sends_png(img):
+    http = FakeHttp([(200, {"message": {"content": "ওজন কমায়", "thinking": ""}, "done_reason": "stop"})])
+    reader = VlmReader(base_url="http://localhost:11434/v1", api_key="ollama", model="qwen3-vl:4b", http=http)
+    assert reader.api == "ollama"
+    out = reader.read(img)
+    url, body = http.sent[0]
+    assert url == "http://localhost:11434/api/chat" and body["think"] is False and body["stream"] is False
+    import base64
+    png = base64.b64decode(body["messages"][0]["images"][0])
+    assert png.startswith(b"\x89PNG")
+    assert out.cleaned_text == "ওজন কমায়"
+
+
+def test_ollama_only_thinking_is_an_error(img):
+    http = FakeHttp([(200, {"message": {"content": "", "thinking": "x" * 900}, "done_reason": "length"})])
+    with pytest.raises(RuntimeError, match="hidden thinking"):
+        VlmReader(base_url="http://localhost:11434/v1", api_key="", model="qwen3-vl:4b", http=http).read(img)
+
+
+def test_ollama_model_without_think_switch(img):
+    http = FakeHttp([(400, "model does not support thinking"), (200, {"message": {"content": "ওজন কমায়"}})])
+    VlmReader(base_url="http://localhost:11434", api_key="", model="gemma3:4b", http=http).read(img)
+    assert "think" not in http.sent[1][1]
+
+
+def test_image_is_shrunk_to_max_side(img):
+    import base64, io
+    from PIL import Image
+    im = Image.open(io.BytesIO(base64.b64decode(image_b64(img, 1600))))
+    assert im.size == (1600, 533)
