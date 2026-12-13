@@ -175,6 +175,82 @@ class GeminiNativeClient:
         raise LlmError("Gemini API kept failing")
 
 
+class OllamaChatClient:
+    """Calls Ollama's own /api/chat (no API key, runs on this computer).
+
+    Better than Ollama's OpenAI-compatible /v1 for small local models: thinking is switched off
+    (think=false), the reply is held to the Pydantic JSON schema (format=<schema>, Ollama's structured
+    output), and the context window is set per call (num_ctx; /v1 is stuck at Ollama's small default and
+    silently cuts long prompts). Looks like ``openai.OpenAI`` from the outside, like GeminiNativeClient.
+    Enable with LLM_PROVIDER=ollama, or just point LLM_BASE_URL at port 11434.
+    """
+
+    def __init__(self, *, base_url: str, timeout: float = 300.0, num_ctx: int = 8192, http=None) -> None:
+        import httpx
+
+        self.root = re.sub(r"/v1/?$", "", base_url.rstrip("/"))
+        self.num_ctx = num_ctx
+        self.http = http or httpx.Client(timeout=timeout)
+        self.chat = self
+        self.completions = self
+        self.schema_ok = True  # set False if Ollama cannot turn a schema into a grammar; then plain JSON mode
+
+    @staticmethod
+    def _message(m: dict) -> dict:
+        content = m["content"]
+        if isinstance(content, str):
+            return {"role": m["role"], "content": content}
+        text, images = [], []
+        for item in content:
+            if item.get("type") == "image_url":
+                images.append(item["image_url"]["url"].split(",", 1)[1])
+            else:
+                text.append(item.get("text", ""))
+        out = {"role": m["role"], "content": "\n".join(text)}
+        if images:
+            out["images"] = images
+        return out
+
+    def _post(self, body: dict):
+        try:
+            return self.http.post(self.root + "/api/chat", json=body)
+        except Exception as exc:
+            if type(exc).__name__ in ("ConnectError", "ConnectTimeout"):
+                raise LlmError(f"No Ollama server answers at {self.root}. Start Ollama (open the Ollama app).") from exc
+            raise
+
+    def create(self, *, model: str, messages: list[dict], temperature: float = 0, response_format=None,
+               json_schema: dict | None = None, **_) -> _Reply:
+        body: dict = {
+            "model": model, "stream": False, "think": False,
+            "messages": [self._message(m) for m in messages],
+            "options": {"temperature": temperature, "num_ctx": self.num_ctx},
+        }
+        if json_schema is not None and self.schema_ok:
+            body["format"] = json_schema
+        elif response_format and response_format.get("type") == "json_object":
+            body["format"] = "json"
+        r = self._post(body)
+        if r.status_code == 400 and "think" in r.text.lower():  # a model without a thinking switch
+            body.pop("think")
+            r = self._post(body)
+        if r.status_code >= 400 and isinstance(body.get("format"), dict):  # schema Ollama cannot handle
+            logger.warning("Ollama refused the JSON schema (%s); using plain JSON mode", r.text[:200])
+            self.schema_ok = False
+            body["format"] = "json"
+            r = self._post(body)
+        if r.status_code == 404:
+            raise LlmError(f"Ollama does not have model {model!r}. Run: ollama pull {model}")
+        if r.status_code >= 400:
+            raise LlmError(f"Ollama error {r.status_code}: {r.text[:500]}")
+        data = r.json()
+        used = data.get("prompt_eval_count") or 0
+        if used >= self.num_ctx - 64:
+            logger.warning("prompt filled the %s-token context; Ollama cut it. Raise LLM_NUM_CTX.", self.num_ctx)
+            print(f"   warning: prompt filled the {self.num_ctx}-token window and was cut; raise LLM_NUM_CTX", flush=True)
+        return _Reply((data.get("message") or {}).get("content") or "")
+
+
 class OpenAICompatibleLlm:
     def __init__(self, *, api_key: str, base_url: str, model: str, timeout: float = 120.0,
                  min_interval: float = 0.0, max_retries: int = 2, client=None) -> None:
@@ -199,11 +275,13 @@ class OpenAICompatibleLlm:
     BUSY_STATUS = (429, 500, 502, 503, 504)
     BUSY_WAITS = (15, 30, 60, 120)
 
-    def _create(self, messages: list[dict]):
+    def _create(self, messages: list[dict], schema: dict | None = None):
+        extra = {"json_schema": schema} if schema is not None and isinstance(self.client, OllamaChatClient) else {}
         for wait in (*self.BUSY_WAITS, None):
             try:
                 return self.client.chat.completions.create(
                     model=self.model, messages=messages, temperature=0, response_format={"type": "json_object"},
+                    **extra,
                 )
             except Exception as exc:
                 status = getattr(exc, "status_code", None)
@@ -212,7 +290,7 @@ class OpenAICompatibleLlm:
                 if status not in self.BUSY_STATUS or wait is None:
                     raise
                 logger.warning("LLM busy (HTTP %s); waiting %ss and retrying", status, wait)
-                print(f"   Gemini busy (HTTP {status}), waiting {wait}s and trying again...", flush=True)
+                print(f"   LLM busy (HTTP {status}), waiting {wait}s and trying again...", flush=True)
                 time.sleep(wait)
                 self._last = time.monotonic()
         raise LlmError("unreachable")
@@ -227,7 +305,8 @@ class OpenAICompatibleLlm:
 
     def _parse(self, system: str, user: str, schema: type[T], *, counter: CallCounter | None = None,
                image: Path | None = None) -> T:
-        schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+        schema_dict = schema.model_json_schema()
+        schema_json = json.dumps(schema_dict, ensure_ascii=False)
         text = f"{user}\n\nReply with ONE JSON object only, matching this JSON schema:\n{schema_json}"
         first = [{"type": "text", "text": text}, image_part(image)] if image is not None else text
         messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
@@ -235,7 +314,7 @@ class OpenAICompatibleLlm:
             if counter is not None:
                 counter.charge_llm()
             self._wait()
-            response = self._create(messages)
+            response = self._create(messages, schema_dict)
             content = _strip_fences(response.choices[0].message.content or "")
             try:
                 return _validate(schema, content)
@@ -249,18 +328,28 @@ class OpenAICompatibleLlm:
         raise LlmError("unreachable")
 
 
+def uses_ollama(provider: str, base_url: str) -> bool:
+    """LLM_PROVIDER=ollama, or the default provider with an Ollama address (port 11434)."""
+    provider = (provider or "").lower()
+    return provider == "ollama" or (provider in ("", "openai", "auto") and ":11434" in (base_url or ""))
+
+
 def llm_from_settings() -> OpenAICompatibleLlm | None:
     s = get_settings()
-    if not s.effective_llm_key:
+    local = uses_ollama(s.llm_provider, s.llm_base_url)
+    if not s.effective_llm_key and not local:
         return None
+    if local:
+        client = OllamaChatClient(base_url=s.llm_base_url, timeout=s.llm_timeout_seconds, num_ctx=s.llm_num_ctx)
+    elif s.llm_provider.lower() == "gemini":
+        client = GeminiNativeClient(api_key=s.effective_llm_key, timeout=s.llm_timeout_seconds,
+                                    max_retries=s.research_max_retries_per_call)
+    else:
+        client = None
     return OpenAICompatibleLlm(
-        api_key=s.effective_llm_key,
+        api_key=s.effective_llm_key or "ollama",
         base_url=s.llm_base_url,
-        client=(
-            GeminiNativeClient(api_key=s.effective_llm_key, timeout=s.llm_timeout_seconds,
-                               max_retries=s.research_max_retries_per_call)
-            if s.llm_provider.lower() == "gemini" else None
-        ),
+        client=client,
         model=s.llm_model,
         timeout=s.llm_timeout_seconds,
         min_interval=s.llm_min_seconds_between_calls,

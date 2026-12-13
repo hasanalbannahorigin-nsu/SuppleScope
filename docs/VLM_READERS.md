@@ -76,3 +76,26 @@ Cards of one ad (`g001_1.png`, `g001_2.png`) are read separately and joined in c
 Drafted gold text must be checked word by word against the picture by a person before it counts as
 gold. A draft made with any AI model favours readers that make the same mistakes as that model, so
 every unchecked line biases the comparison.
+
+## Fully local (no API at all)
+
+The claim extractor and the research agent can run on the same Ollama model as the reader. Set in `.env`:
+
+```
+OCR_PRIMARY_PROVIDER=vlm
+VLM_MODEL=qwen3-vl:4b-instruct
+LLM_PROVIDER=ollama
+LLM_BASE_URL=http://localhost:11434
+LLM_MODEL=qwen3-vl:4b-instruct
+LLM_NUM_CTX=8192
+LLM_TIMEOUT_SECONDS=300
+LLM_MIN_SECONDS_BETWEEN_CALLS=0
+```
+
+With `LLM_PROVIDER=ollama` the app calls Ollama's own `/api/chat`: thinking off, each reply held to the
+Pydantic JSON schema (`format`), and the context window set by `LLM_NUM_CTX` (the OpenAI-style `/v1` route
+keeps Ollama's small default and silently cuts long prompts; the app prints a warning when a prompt fills the
+window). Reader and text model share one model and one window size, so Ollama keeps a single copy in GPU memory.
+On a 6 GB GPU a 4B model with 8192 tokens fits; Gemma 4 E4B (about 6.6 GB on Ollama) spills to the CPU.
+PubMed, Europe PMC, openFDA and web search are still used by the research agent: they are public lookups, not
+model APIs.

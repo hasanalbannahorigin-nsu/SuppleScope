@@ -112,12 +112,13 @@ class VlmReader:
     def __init__(self, *, base_url: str, api_key: str, model: str, style: str = "transcribe",
                  timeout: float = 600.0, max_tokens: int = 4096, reasoning_effort: str = "none",
                  api: str = "auto", max_image_side: int = 1600, repeat_penalty: float = 1.15,
-                 client=None, http=None) -> None:
+                 num_ctx: int = 8192, client=None, http=None) -> None:
         if style not in STYLES:
             raise ValueError(f"VLM_PROMPT must be one of {', '.join(STYLES)}, not {style!r}")
         self.model, self.style, self.max_tokens = model, style, max_tokens
         self.reasoning_effort = reasoning_effort.strip()
         self.base_url, self.max_image_side, self.repeat_penalty = base_url, max_image_side, repeat_penalty
+        self.num_ctx = num_ctx
         self.api = ("ollama" if is_ollama(base_url) else "openai") if api == "auto" else api
         if self.api not in ("ollama", "openai"):
             raise ValueError(f"VLM_API must be auto, ollama or openai, not {api!r}")
@@ -152,7 +153,7 @@ class VlmReader:
             "messages": [{"role": "user", "content": self.prompt,
                           "images": [image_b64(Path(path), self.max_image_side)]}],
             "options": {"temperature": 0, "num_predict": self.max_tokens, "repeat_penalty": self.repeat_penalty,
-                        "repeat_last_n": 256},
+                        "repeat_last_n": 256, "num_ctx": self.num_ctx},
         }
         url = self._ollama_root() + "/api/chat"
         try:
@@ -219,7 +220,8 @@ def vlm_from_settings() -> VlmReader:
     return VlmReader(base_url=s.vlm_base_url, api_key=s.vlm_api_key, model=s.vlm_model, style=s.vlm_prompt,
                      timeout=s.vlm_timeout_seconds, max_tokens=s.vlm_max_tokens,
                      reasoning_effort=s.vlm_reasoning_effort, api=s.vlm_api, max_image_side=s.vlm_max_image_side,
-                     repeat_penalty=s.vlm_repeat_penalty)
+                     repeat_penalty=s.vlm_repeat_penalty,
+                     num_ctx=s.llm_num_ctx)  # same window as the text model, so one loaded copy serves both
 
 
 class VlmOcrProvider(OcrProvider):

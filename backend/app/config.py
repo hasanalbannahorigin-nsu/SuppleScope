@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o-mini"
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
+    # Context window for a local Ollama model (prompt + reply, in tokens). Ollama's own default is small and
+    # cuts long prompts without saying so. 8192 fits a 4B model on a 6 GB GPU; raise it if a warning says so.
+    llm_num_ctx: int = 8192
 
     web_search_provider: str = "merged"  # duckduckgo | tavily | merged
     tavily_api_key: str = ""
