@@ -63,10 +63,12 @@ class VlmReader:
     """One chat call per picture to an OpenAI-compatible VLM server."""
 
     def __init__(self, *, base_url: str, api_key: str, model: str, style: str = "transcribe",
-                 timeout: float = 600.0, max_tokens: int = 4096, client=None) -> None:
+                 timeout: float = 600.0, max_tokens: int = 4096, reasoning_effort: str = "none",
+                 client=None) -> None:
         if style not in STYLES:
             raise ValueError(f"VLM_PROMPT must be one of {', '.join(STYLES)}, not {style!r}")
         self.model, self.style, self.max_tokens = model, style, max_tokens
+        self.reasoning_effort = reasoning_effort.strip()
         if client is None:
             import openai
 
@@ -81,10 +83,18 @@ class VlmReader:
 
     def read(self, path: Path) -> OcrOutput:
         t0 = time.time()
+        kw = dict(model=self.model, messages=self.messages(path), temperature=0, max_tokens=self.max_tokens)
+        if self.reasoning_effort:
+            kw["extra_body"] = {"reasoning_effort": self.reasoning_effort}
         try:
-            reply = self.client.chat.completions.create(
-                model=self.model, messages=self.messages(path), temperature=0, max_tokens=self.max_tokens,
-            )
+            try:
+                reply = self.client.chat.completions.create(**kw)
+            except Exception as exc:  # a server that does not know reasoning_effort: ask once more without it
+                if "extra_body" not in kw or getattr(exc, "status_code", None) != 400:
+                    raise
+                kw.pop("extra_body")
+                self.reasoning_effort = ""
+                reply = self.client.chat.completions.create(**kw)
         except Exception as exc:
             if type(exc).__name__ == "APIConnectionError":
                 raise RuntimeError(f"No VLM server answers at {getattr(self.client, 'base_url', 'VLM_BASE_URL')}. "
@@ -93,8 +103,17 @@ class VlmReader:
                 raise RuntimeError(f"The VLM server does not have model {self.model!r}. "
                                    f"With Ollama run: ollama pull {self.model}") from exc
             raise
-        raw = reply.choices[0].message.content or ""
+        choice = reply.choices[0]
+        raw = choice.message.content or ""
         text = clean_reply(raw, self.style)
+        if not text:
+            extra = getattr(choice.message, "model_extra", None) or {}
+            thought = extra.get("reasoning") or extra.get("reasoning_content") or ""
+            why = f"finish_reason={getattr(choice, 'finish_reason', None)}"
+            if thought:
+                why += f", {len(thought)} characters of hidden thinking and no answer"
+            raise RuntimeError(f"{self.model} returned no text ({why}). If it is a thinking model, keep "
+                               "VLM_REASONING_EFFORT=none, raise VLM_MAX_TOKENS, or use an instruct model.")
         return OcrOutput(provider="vlm", raw_text=raw, cleaned_text=text, average_confidence=None,
                          extra={"model": self.model, "prompt": self.style, "seconds": round(time.time() - t0, 1)})
 
@@ -102,7 +121,8 @@ class VlmReader:
 def vlm_from_settings() -> VlmReader:
     s = get_settings()
     return VlmReader(base_url=s.vlm_base_url, api_key=s.vlm_api_key, model=s.vlm_model, style=s.vlm_prompt,
-                     timeout=s.vlm_timeout_seconds, max_tokens=s.vlm_max_tokens)
+                     timeout=s.vlm_timeout_seconds, max_tokens=s.vlm_max_tokens,
+                     reasoning_effort=s.vlm_reasoning_effort)
 
 
 class VlmOcrProvider(OcrProvider):

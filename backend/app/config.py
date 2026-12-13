@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     vlm_prompt: str = "transcribe"
     vlm_timeout_seconds: float = 600.0
     vlm_max_tokens: int = 4096
+    # Thinking models (Qwen3-VL on Ollama) can spend every token on hidden reasoning and return no text.
+    # "none" asks the server to switch thinking off; empty = send nothing (server default).
+    vlm_reasoning_effort: str = "none"
     banglabert_model_name: str = "csebuetnlp/banglabert"
 
     # ---- completed stack (see docs/STACK_COMPLETION.md) ----------------------------------

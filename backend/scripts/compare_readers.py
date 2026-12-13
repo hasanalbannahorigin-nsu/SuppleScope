@@ -61,6 +61,8 @@ def load_gold_dir(folder: Path) -> dict[str, dict]:
     """g001.txt -> {"g001": {"transcript_lines": [...], "ad_gold": {"claims": []}}} (text gold only)."""
     gold = {}
     for f in sorted(folder.glob("*.txt")):
+        if f.stem.strip().upper().startswith(("README", "UNSURE")):
+            continue
         # "[?]" marks a word the typist could not read: it is not gold text, so it is dropped
         lines = [re.sub(r"\s{2,}", " ", ln.replace("[?]", " ")).strip()
                  for ln in f.read_text(encoding="utf-8-sig").splitlines()]

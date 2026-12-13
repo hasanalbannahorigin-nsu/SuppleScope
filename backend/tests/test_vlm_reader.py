@@ -151,3 +151,42 @@ def test_compare_readers_typed_gold_dir_with_cards(tmp_path):
     assert "### Typed gold ads (text only)" in summary
     assert "| qwen3-vl-8b | 1/1 | 0.000 | 0.000 | 1.000 | 1.000 | - | 5.0 |" in summary
     assert "| qwen3-vl-8b | 2/2 | 0.000 |" in summary
+
+
+def test_thinking_off_is_requested_and_empty_reply_is_an_error(img):
+    class Msg(SimpleNamespace):
+        pass
+
+    class Client(FakeClient):
+        def create(self, **kw):
+            self.sent.append(kw)
+            msg = Msg(content="", model_extra={"reasoning": "x" * 500})
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="length")])
+
+    client = Client("")
+    with pytest.raises(RuntimeError, match="hidden thinking"):
+        VlmReader(base_url="x", api_key="", model="qwen3-vl:4b", client=client).read(img)
+    assert client.sent[0]["extra_body"] == {"reasoning_effort": "none"}
+
+
+def test_server_without_reasoning_effort_is_asked_again(img):
+    class Bad(Exception):
+        status_code = 400
+
+    class Client(FakeClient):
+        def create(self, **kw):
+            self.sent.append(kw)
+            if "extra_body" in kw:
+                raise Bad("unknown field")
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ওজন কমায়"))])
+
+    client = Client("")
+    out = VlmReader(base_url="x", api_key="", model="m", client=client).read(img)
+    assert out.cleaned_text == "ওজন কমায়" and len(client.sent) == 2 and "extra_body" not in client.sent[1]
+
+
+def test_readme_in_gold_dir_is_skipped(tmp_path):
+    mod = _load("compare_readers")
+    (tmp_path / "README.txt").write_text("drafts", encoding="utf-8")
+    (tmp_path / "g001.txt").write_text("ওজন কমায়", encoding="utf-8")
+    assert list(mod.load_gold_dir(tmp_path)) == ["g001"]
