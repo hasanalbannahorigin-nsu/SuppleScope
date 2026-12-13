@@ -114,3 +114,40 @@ def test_compare_readers_scores_gold_text_and_texts_folder(tmp_path):
     mod.main([str(imgs), "--readers", "none", "--texts", str(tmp_path / "texts")])
     summary = (imgs / "reader_compare" / "summary.md").read_text(encoding="utf-8")
     assert "| paddleocr-vl-1.5 | 1/1 | 0.000 |" in summary and "| 2.5 |" in summary
+
+
+def test_compare_readers_typed_gold_dir_with_cards(tmp_path):
+    mod = _load("compare_readers")
+    gold_dir = tmp_path / "gold_text"
+    gold_dir.mkdir()
+    (gold_dir / "g001.txt").write_text("﻿ডায়াবেটিস নিয়ন্ত্রণ করে\n\nঅর্ডার করতে কল করুন\n", encoding="utf-8")
+    (gold_dir / "g002.txt").write_text("ওজন [?] কমায়\n[?]\n", encoding="utf-8")
+    gold = mod.load_gold_dir(gold_dir)
+    assert gold["g001"]["transcript_lines"] == ["ডায়াবেটিস নিয়ন্ত্রণ করে", "অর্ডার করতে কল করুন"]
+    assert gold["g002"]["transcript_lines"] == ["ওজন কমায়"]
+
+    pics = tmp_path / "ads_raw"
+    pics.mkdir()
+    for name in ("g001_2.png", "g001_1.png", "g002.png", "g003.png", "r01_saduri__real.jpeg"):
+        (pics / name).write_bytes(b"x")
+    all_gold = {**mod.load_gold(), **gold}
+    found = mod.find_images([pics], all_gold)
+    assert [p.name for p in found["g001"]] == ["g001_1.png", "g001_2.png"]
+    assert "g003" not in found and "r01_saduri" in found
+
+    s = mod.score(gold["g001"], "ডায়াবেটিস নিয়ন্ত্রণ করে\nঅর্ডার করতে কল করুন")
+    assert s["cer"] == 0 and s["claim_recall"] == "" and s["gold"] == "gold_dir"
+
+    texts = tmp_path / "texts" / "qwen3-vl-8b"
+    texts.mkdir(parents=True)
+    (texts / "g001_1.txt").write_text("ডায়াবেটিস নিয়ন্ত্রণ করে", encoding="utf-8")
+    (texts / "g001_2.txt").write_text("অর্ডার করতে কল করুন", encoding="utf-8")
+    (texts / "seconds.json").write_text('{"g001_1": 2.0, "g001_2": 3.0}', encoding="utf-8")
+    g = mod.load_gold()["r01_saduri"]
+    (texts / "r01_saduri.txt").write_text("\n".join(g["transcript_lines"]), encoding="utf-8")
+    mod.main([str(pics), "--readers", "none", "--gold-dir", str(gold_dir), "--texts", str(tmp_path / "texts")])
+    out = pics / "reader_compare"
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    assert "### Typed gold ads (text only)" in summary
+    assert "| qwen3-vl-8b | 1/1 | 0.000 | 0.000 | 1.000 | 1.000 | - | 5.0 |" in summary
+    assert "| qwen3-vl-8b | 2/2 | 0.000 |" in summary

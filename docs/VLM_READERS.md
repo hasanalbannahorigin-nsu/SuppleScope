@@ -58,3 +58,21 @@ lower extraction quality than Gemini with a 4B model; measure it with `scripts/e
 Both have official vLLM recipes (OpenAI-compatible server). Serve one on a Linux GPU (WSL2 or Colab), set
 `VLM_BASE_URL` to that server, `VLM_MODEL` to the served model name, and `VLM_PROMPT=paddleocr_vl` or
 `nemotron_parse`. The app sends the model's own task prompt and strips layout tags from the reply.
+
+## More gold: typed text for collected ads
+
+The 7 JSON gold ads are few. Type the visible text of more ads, one UTF-8 file per ad
+(`D:\CSE499\ads_raw\gold_text\g001.txt`): every visible word, one printed line per line, no labels.
+Then add the folder (pictures can be in a second folder):
+
+```
+python scripts/compare_readers.py D:\CSE499\gold_images D:\CSE499\ads_raw --gold-dir D:\CSE499\ads_raw\gold_text --texts D:\CSE499\vlm_texts
+```
+
+Typed ads get CER, WER and word recall/precision; claim recall stays on the 7 claim-labelled ads.
+`summary.md` then has one table for all ads, one for the 7, and one for the typed ads.
+Cards of one ad (`g001_1.png`, `g001_2.png`) are read separately and joined in card order.
+
+Drafted gold text must be checked word by word against the picture by a person before it counts as
+gold. A draft made with any AI model favours readers that make the same mistakes as that model, so
+every unchecked line biases the comparison.

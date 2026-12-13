@@ -1,5 +1,5 @@
 """Compare ad readers (Tesseract, EasyOCR, Gemini API, self-hosted VLMs, PaddleOCR-VL, Nemotron Parse)
-on the 7 hand-typed gold ads.
+on the 7 hand-typed gold ads, plus any ads you typed out yourself (--gold-dir).
 
     cd backend
     # run readers here (each one that is set up; the rest are skipped with a note)
@@ -8,12 +8,19 @@ on the 7 hand-typed gold ads.
     python scripts/compare_readers.py D:\\CSE499\\gold_images --texts D:\\CSE499\\vlm_texts
     # score only (no reader is run)
     python scripts/compare_readers.py D:\\CSE499\\gold_images --readers none --texts D:\\CSE499\\vlm_texts
+    # more gold: your own typed text for collected ads (g001.txt ...), pictures in a second folder
+    python scripts/compare_readers.py D:\\CSE499\\gold_images D:\\CSE499\\ads_raw --gold-dir D:\\CSE499\\ads_raw\\gold_text
 
-Images are matched to gold ads by name: r01_saduri__real.jpeg or r01_saduri.png -> r01_saduri.
+Images are matched to gold ads by name: r01_saduri__real.jpeg or r01_saduri.png -> r01_saduri; g001.png -> g001.
+Cards of one ad (g001_1.png, g001_2.png) are read one by one and their text joined in card order.
+--gold-dir: one UTF-8 .txt per ad (g001.txt), every visible word, one printed line per line, no labels;
+[?] marks an unreadable word and is ignored.
+Those ads have no claim gold, so they get the text measures only (claim recall is left empty).
 Writes to <images>/reader_compare (or --out):
   <reader>/<ad_id>.txt   the text each reader produced
   results.csv            one row per reader and ad; readers from earlier runs are kept, so run once per model
-  summary.md             mean per reader, best first (paste into the thesis)
+  summary.md             mean per reader, best first (paste into the thesis); with --gold-dir also one
+                         table for the 7 claim-labelled ads and one for your typed ads
 
 Measures (gold = the transcript_lines in eval/real_ads_gold.json):
   CER, WER          character / word error rate against the gold text, in gold line order (lower is better)
@@ -42,7 +49,7 @@ from app.services.ocr.normalize import normalize_unicode  # noqa: E402
 
 GOLD = ROOT / "eval" / "real_ads_gold.json"
 IMAGE_TYPES = {".png", ".jpg", ".jpeg", ".webp"}
-FIELDS = ["reader", "ad_id", "cer", "wer", "word_recall", "word_precision", "claim_recall", "chars", "seconds", "error"]
+FIELDS = ["reader", "ad_id", "gold", "cer", "wer", "word_recall", "word_precision", "claim_recall", "chars", "seconds", "error"]
 _PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
 
 
@@ -50,14 +57,43 @@ def load_gold(path: Path = GOLD) -> dict[str, dict]:
     return {g["id"]: g for g in json.loads(path.read_text(encoding="utf-8"))}
 
 
-def find_images(folder: Path, gold_ids) -> dict[str, Path]:
-    found = {}
-    for p in sorted(folder.iterdir()):
-        if p.is_file() and p.suffix.lower() in IMAGE_TYPES:
-            key = p.stem.split("__")[0]
-            if key in gold_ids:
-                found[key] = p
-    return found
+def load_gold_dir(folder: Path) -> dict[str, dict]:
+    """g001.txt -> {"g001": {"transcript_lines": [...], "ad_gold": {"claims": []}}} (text gold only)."""
+    gold = {}
+    for f in sorted(folder.glob("*.txt")):
+        # "[?]" marks a word the typist could not read: it is not gold text, so it is dropped
+        lines = [re.sub(r"\s{2,}", " ", ln.replace("[?]", " ")).strip()
+                 for ln in f.read_text(encoding="utf-8-sig").splitlines()]
+        lines = [ln for ln in lines if ln]
+        if lines:
+            gold[f.stem.strip()] = {"id": f.stem.strip(), "transcript_lines": lines, "ad_gold": {"claims": []},
+                                    "source": "gold_dir"}
+    return gold
+
+
+def gold_key(stem: str, gold_ids) -> tuple[str, int] | None:
+    """File stem -> (gold ad id, card number). r01_saduri__real -> (r01_saduri, 0); g001_2 -> (g001, 2)."""
+    key = stem.split("__")[0].strip()
+    if key in gold_ids:
+        return key, 0
+    m = re.fullmatch(r"(.+?)_(\d+)", key)
+    if m and m.group(1) in gold_ids:
+        return m.group(1), int(m.group(2))
+    return None
+
+
+def find_images(folders, gold_ids) -> dict[str, list[Path]]:
+    """Gold ad id -> its pictures in card order, from one or more folders."""
+    if isinstance(folders, Path):
+        folders = [folders]
+    found: dict[str, list[tuple[int, Path]]] = {}
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_TYPES and (k := gold_key(p.stem, gold_ids)):
+                found.setdefault(k[0], []).append((k[1], p))
+    return {k: [p for _, p in sorted(v)] for k, v in found.items()}
 
 
 def _words(text: str) -> list[str]:
@@ -81,6 +117,7 @@ def claim_found(claim: str, text: str, threshold: float = 85.0) -> bool:
 
 def score(gold: dict, text: str) -> dict:
     ref = "\n".join(gold["transcript_lines"])
+    text = "\n".join(ln.strip() for ln in text.strip().splitlines() if ln.strip())
     ref_words, hyp_words = Counter(_words(ref)), Counter(_words(text))
     overlap = sum((ref_words & hyp_words).values())
     claims = gold["ad_gold"].get("claims", [])
@@ -90,6 +127,7 @@ def score(gold: dict, text: str) -> dict:
         "word_recall": round(overlap / max(1, sum(ref_words.values())), 3),
         "word_precision": round(overlap / sum(hyp_words.values()), 3) if hyp_words else 0.0,
         "claim_recall": round(sum(claim_found(c, text) for c in claims) / len(claims), 3) if claims else "",
+        "gold": gold.get("source", "json"),
         "chars": len(text),
     }
 
@@ -138,21 +176,34 @@ def summarise(rows: list[dict]) -> str:
     table = []
     for reader, rs in by.items():
         ok = [r for r in rs if not r.get("error")]
-        means = {k: statistics.mean(float(r[k]) for r in ok if r[k] != "") if ok else float("nan") for k in keys}
+        means = {}
+        for k in keys:
+            vals = [float(r[k]) for r in ok if r.get(k) not in ("", None)]
+            means[k] = statistics.mean(vals) if vals else float("nan")
         secs = [float(r["seconds"]) for r in ok if r.get("seconds") not in ("", None)]
         table.append((reader, len(ok), len(rs), means, statistics.mean(secs) if secs else None))
-    table.sort(key=lambda t: (-t[3]["claim_recall"] if t[3]["claim_recall"] == t[3]["claim_recall"] else 1, t[3]["cer"]))
+    def nan_last(x, sign=1):
+        return sign * x if x == x else float("inf")
+
+    table.sort(key=lambda t: (nan_last(t[3]["claim_recall"], -1), nan_last(t[3]["cer"])))
+
+    def f(x):
+        return f"{x:.3f}" if x == x else "-"
+
     lines = ["| Reader | Ads | CER | WER | Word recall | Word precision | Claim recall | Sec/ad |",
              "|---|---|---|---|---|---|---|---|"]
     for reader, n_ok, n, m, sec in table:
-        lines.append(f"| {reader} | {n_ok}/{n} | {m['cer']:.3f} | {m['wer']:.3f} | {m['word_recall']:.3f} | "
-                     f"{m['word_precision']:.3f} | {m['claim_recall']:.3f} | {'' if sec is None else f'{sec:.1f}'} |")
+        lines.append(f"| {reader} | {n_ok}/{n} | {f(m['cer'])} | {f(m['wer'])} | {f(m['word_recall'])} | "
+                     f"{f(m['word_precision'])} | {f(m['claim_recall'])} | {'' if sec is None else f'{sec:.1f}'} |")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("images", type=Path, help="Folder with the gold ad pictures (r01_saduri__real.jpeg ...)")
+    ap.add_argument("images", type=Path, nargs="+",
+                    help="Folder(s) with the gold ad pictures (r01_saduri__real.jpeg ..., g001.png ...)")
+    ap.add_argument("--gold-dir", type=Path, action="append", default=[],
+                    help="Folder of your own typed gold text, one <ad_id>.txt per ad (text measures only)")
     ap.add_argument("--readers", default="tesseract,gemini,vlm",
                     help="Comma list to run here: tesseract, easyocr, gemini, vlm; 'none' to only score --texts")
     ap.add_argument("--vlm-label", default="", help="Name for the vlm reader in the table, e.g. qwen3-vl-8b-ollama")
@@ -161,22 +212,31 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(argv)
 
     gold = load_gold()
-    images = find_images(args.images, gold) if args.images.is_dir() else {}
-    out = args.out or args.images / "reader_compare"
+    for d in args.gold_dir:
+        if not d.is_dir():
+            sys.exit(f"Gold text folder not found: {d}")
+        extra = load_gold_dir(d)
+        print(f"{len(extra)} typed gold ad(s) in {d}", flush=True)
+        gold.update(extra)
+    images = find_images(args.images, gold)
+    out = args.out or args.images[0] / "reader_compare"
     out.mkdir(parents=True, exist_ok=True)
     rows: list[dict] = []
 
     names = [] if args.readers.strip().lower() == "none" else [n.strip() for n in args.readers.split(",") if n.strip()]
     if names and not images:
-        sys.exit(f"No gold ad pictures found in {args.images} (expected names like r01_saduri__real.jpeg)")
-    print(f"{len(images)} gold ad picture(s) found", flush=True)
+        sys.exit(f"No gold ad pictures found in {', '.join(map(str, args.images))} "
+                 "(expected names like r01_saduri__real.jpeg or g001.png)")
+    missing = sorted(k for k, g in gold.items() if g.get("source") == "gold_dir" and k not in images)
+    print(f"{len(images)} gold ad(s) with pictures found" + (f"; no picture for {', '.join(missing)}" if missing else ""),
+          flush=True)
     for reader, fn in make_readers(names, args.vlm_label).items():
         (out / safe(reader)).mkdir(exist_ok=True)
-        for ad_id, path in images.items():
+        for ad_id, paths in images.items():
             t0 = time.time()
             row = {"reader": reader, "ad_id": ad_id, "error": ""}
             try:
-                text = fn(path)
+                text = "\n".join(fn(p) for p in paths)
                 row["seconds"] = round(time.time() - t0, 1)
                 (out / safe(reader) / f"{ad_id}.txt").write_text(text, encoding="utf-8")
                 row.update(score(gold[ad_id], text))
@@ -191,12 +251,16 @@ def main(argv: list[str] | None = None) -> None:
             timing = {}
             if (sub / "seconds.json").exists():
                 timing = json.loads((sub / "seconds.json").read_text(encoding="utf-8"))
+            cards: dict[str, list[tuple[int, str, str]]] = {}
             for f in sorted(sub.glob("*.txt")):
-                ad_id = f.stem.split("__")[0]
-                if ad_id not in gold:
-                    continue
-                text = f.read_text(encoding="utf-8")
-                rows.append({"reader": sub.name, "ad_id": ad_id, "error": "", "seconds": timing.get(ad_id, ""),
+                if k := gold_key(f.stem, gold):
+                    cards.setdefault(k[0], []).append((k[1], f.stem, f.read_text(encoding="utf-8")))
+            for ad_id, parts in sorted(cards.items()):
+                parts.sort()
+                text = "\n".join(t for _, _, t in parts)
+                secs = [timing.get(stem) for _, stem, _ in parts]
+                secs = round(sum(secs), 1) if all(isinstance(x, (int, float)) for x in secs) else ""
+                rows.append({"reader": sub.name, "ad_id": ad_id, "error": "", "seconds": secs,
                              **score(gold[ad_id], text)})
 
     if not rows:
@@ -212,6 +276,12 @@ def main(argv: list[str] | None = None) -> None:
         w.writeheader()
         w.writerows(rows)
     table = summarise(rows)
+    sets = sorted({r.get("gold") or "json" for r in rows})
+    if len(sets) > 1:  # also one table per gold set: the 7 claim-labelled ads, and your typed ads
+        names = {"json": "7 gold ads with claim labels", "gold_dir": "Typed gold ads (text only)"}
+        table = "### All gold ads\n\n" + table + "".join(
+            f"\n\n### {names.get(g, g)}\n\n" + summarise([r for r in rows if (r.get("gold") or "json") == g])
+            for g in sets)
     (out / "summary.md").write_text(table + "\n", encoding="utf-8")
     print("\n" + table + f"\n\nResults in {out}")
 
