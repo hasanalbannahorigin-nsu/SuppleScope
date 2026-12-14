@@ -88,3 +88,14 @@ def test_full_context_warns(capsys):
                               client=OllamaChatClient(base_url="http://localhost:11434", num_ctx=8192, http=http))
     llm.parse("s", "u", Item)
     assert "LLM_NUM_CTX" in capsys.readouterr().out
+
+
+def test_clean_up_call_only_for_character_ocr():
+    from app.services.extraction.grounded import GroundedExtractor
+    from app.services.ocr.document import ocr_document_from_text
+
+    ex = GroundedExtractor(llm=None)
+    assert not ex._wants_clean(ocr_document_from_text("a", "লেখা", provider="gold_transcript"))
+    assert not ex._wants_clean(ocr_document_from_text("a", "লেখা", provider="vlm"))
+    assert ex._wants_clean(ocr_document_from_text("a", "লেখা", provider="tesseract"))
+    assert not GroundedExtractor(llm=None, clean=False)._wants_clean(ocr_document_from_text("a", "x", provider="tesseract"))

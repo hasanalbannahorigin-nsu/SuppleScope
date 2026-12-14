@@ -132,11 +132,12 @@ Rules:
   (boosts a normal function), SAFETY ("no side effects", "safe", "natural", "chemical-free"), REPLACEMENT
   ("no need for medicine/insulin"), OTHER (approvals, certificates, guarantees, anything else).
 - Ingredients: only those named in the ad, with amount only if written. `name_en` is the English name
-  for searching (translation/transliteration only).
+  for searching (translation/transliteration only). A pack or label line that names a substance, often with
+  an amount ("জিংক ১৫ মি.গ্রা.", "Vitamin C 500 mg", "অশ্বগন্ধা নির্যাস"), is an ingredient, never other_text.
 - Usage: one entry per dosing instruction; numbers for dose_amount and times_per_day; null when not written.
 - Warnings: cautions, contraindications, "consult a doctor", age limits.
 - other_text: other printed text worth keeping that makes no claim about the product (price, offers, order
-  phone, delivery, pack size, slogans such as "হেলদি থাকুন")."""
+  phone, delivery, pack size such as "৩০ ক্যাপসুল", slogans such as "হেলদি থাকুন"). Ingredient lines do not go here."""
 
 REPAIR_SYSTEM = EXTRACT_SYSTEM + """
 
@@ -300,9 +301,21 @@ class ExtractionRun:
     repair_rounds: int = 0
 
 
+# Text sources that need no OCR clean-up call (see GroundedExtractor).
+NO_CLEAN_PROVIDERS = {"vlm", "llm_vision", "gemini", "gold_transcript", "text"}
+
+
 class GroundedExtractor:
-    def __init__(self, llm: JsonLlm, *, clean: bool = True, max_repairs: int = 1) -> None:
+    def __init__(self, llm: JsonLlm, *, clean: bool | None = None, max_repairs: int = 1) -> None:
+        """clean=None (auto): run the OCR clean-up call only when some text came from a character OCR engine
+        (Tesseract, EasyOCR, Cloud Vision) or speech-to-text. A vision model's copy or a typed transcript has no
+        broken conjuncts to fix, and a small local model asked to "fix" clean text can damage words."""
         self.llm, self.clean, self.max_repairs = llm, clean, max_repairs
+
+    def _wants_clean(self, doc: OcrDocument) -> bool:
+        if self.clean is not None:
+            return self.clean
+        return any(seg.provider not in NO_CLEAN_PROVIDERS for seg in doc.segments)
 
     def _clean(self, raw: str) -> _Cleaned:
         out = self.llm.parse(CLEAN_SYSTEM, f"<ocr_text>\n{raw}\n</ocr_text>", _Cleaned)
@@ -315,7 +328,7 @@ class GroundedExtractor:
         raw = normalize(doc.full_text)
         if not raw.strip():
             return ExtractionRun(AdExtraction(ad_id=doc.ad_id, extractor=self._info()), raw)
-        cleaned = self._clean(raw) if self.clean else _Cleaned(text=raw)
+        cleaned = self._clean(raw) if self._wants_clean(doc) else _Cleaned(text=raw)
         ex = self.llm.parse(EXTRACT_SYSTEM, f"<ad_text>\n{cleaned.text}\n</ad_text>", _Extraction)
         issues = check_grounding(ex, cleaned.text, raw)
         rounds = 0
