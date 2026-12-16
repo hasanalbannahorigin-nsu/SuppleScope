@@ -118,3 +118,14 @@ def test_extract_prompt_example_only_for_local():
     assert EXAMPLE_AD not in extract_prompt("লেখা", local=False)
     local = extract_prompt("লেখা", local=True)
     assert EXAMPLE_AD in local and local.rstrip().endswith("লেখা\n</ad_text>")
+
+
+def test_effect_word_filter_and_empty_fields():
+    from app.services.extraction.grounded import _Extraction, has_effect_word
+
+    assert not has_effect_word("ক্লান্ত লাগে") and not has_effect_word("দুর্বল হাড়") and not has_effect_word("একটি কাঠের চিরুনি")
+    assert has_effect_word("হাড় মজবুত করে") and has_effect_word("কোন পার্শ্বপ্রতিক্রিয়া নেই") and has_effect_word("Supports heart health")
+    ex = _Extraction.model_validate({"product_name": {"value": "", "evidence": ""},
+                                     "manufacturer": {"name": None, "phone": {"value": "", "evidence": ""}},
+                                     "usage": [{"evidence": ""}], "claims": [{"text": "", "claim_type": "OTHER", "evidence": ""}]})
+    assert ex.product_name is None and ex.manufacturer.phone is None and not ex.usage and not ex.claims

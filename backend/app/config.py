@@ -43,11 +43,11 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_base_url: str = "https://api.openai.com/v1"
     # Context window for a local Ollama model (prompt + reply, in tokens). Ollama's own default is small and
-    # cuts long prompts without saying so. 8192 fits a 4B model on a 6 GB GPU; raise it if a warning says so.
-    llm_num_ctx: int = 12288
+    # cuts long prompts without saying so. 10240 keeps Qwen3 4B fully on a 6 GB GPU (12288 spilled to the CPU); raise it if a warning says so.
+    llm_num_ctx: int = 10240
     # Local Ollama only: reply length cap, and none | json | schema for Ollama's constrained JSON decoding
     # (none is best for Bangla with Qwen3: the grammar garbled letters and gave empty objects).
-    llm_max_tokens: int = 6144
+    llm_max_tokens: int = 5120
     llm_json_format: str = "none"
 
     web_search_provider: str = "merged"  # duckduckgo | tavily | merged

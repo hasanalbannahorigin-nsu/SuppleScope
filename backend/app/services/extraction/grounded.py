@@ -9,6 +9,7 @@ one repair round, and anything still failing is dropped and listed in
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -109,6 +110,26 @@ class _Manufacturer(BaseModel):
     website: Optional[_Field] = None
 
 
+def _drop_empty(data):
+    """Small models write {"value": "", "evidence": ""} for a field the ad does not show; that means null."""
+    if not isinstance(data, dict):
+        return data
+    empty = lambda v: isinstance(v, dict) and not str(v.get("value") or v.get("text") or v.get("name") or "").strip() \
+        and not v.get("dose_amount")
+    out = dict(data)
+    for key in ("product_name", "brand"):
+        if empty(out.get(key)):
+            out[key] = None
+    if isinstance(out.get("manufacturer"), dict):
+        out["manufacturer"] = {k: (None if empty(v) else v) for k, v in out["manufacturer"].items()}
+    for key in ("ingredients", "claims", "warnings", "other_text"):
+        if isinstance(out.get(key), list):
+            out[key] = [v for v in out[key] if not empty(v) and v != ""]
+    if isinstance(out.get("usage"), list):
+        out["usage"] = [u for u in out["usage"] if not (isinstance(u, dict) and not (u.get("evidence") or "").strip())]
+    return out
+
+
 class _Extraction(BaseModel):
     product_name: Optional[_Field] = None
     brand: Optional[_Field] = None
@@ -119,6 +140,11 @@ class _Extraction(BaseModel):
     warnings: list[_Field] = Field(default_factory=list)
     other_text: list[_Field] = Field(default_factory=list)
     unreadable: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_empty(cls, data):
+        return _drop_empty(data)
 
 
 CLEAN_SYSTEM = """You fix OCR errors in Bangla/English health-supplement advertisements.
@@ -411,6 +437,23 @@ def extract_prompt(text: str, local: bool) -> str:
             f"Now the real ad. Extract from this text only:\n{ad}")
 
 
+# Words that show a line says what the product does or is (an effect, a promise, safety, nature, approval).
+# Small local models also list the ad's symptom lists ("ক্লান্ত লাগে", "দুর্বল হাড়") and free gifts as claims; a
+# "claim" without any of these words is dropped for local models (it goes to `rejected`, so nothing is hidden).
+# Checked on 420 hand-written gold claims (7 gold ads + 60 Google ads): 5 would be dropped, all bare condition words.
+_EFFECT_BN = ["কর", "বাড়", "বাড়", "কমা", "কমে", "দূর", "দুর ", "রাখ", "সহায়", "সহায়", "সাহায্য", "মুক্ত", "মুক্তি", "নিয়ন্ত্রণ", "নিয়ন্ত্রণ", "নিয়ন্ত্রন",
+      "সমাধান", "প্রতিরোধ", "উন্নত", "মজবুত", "ফিরিয়ে", "ফিরিয়ে", "শক্তিশালী", "পারে", "দেয়", "দেয়", "দিবে", "হবে", "বৃদ্ধি", "উপশম",
+      "নিরাময়", "নিরাময়", "%", "গ্যারান্টি", "অনুমোদিত", "নিরাপদ", "কার্যকর", "প্রাকৃতিক", "ন্যাচারাল", "হারবাল", "ভেষজ", "পার্শ্ব",
+      "সাইড", "চিকিৎসা", "প্রমাণ", "প্রমান", "সার্টিফাইড", "সনদ", "উপকার", "পূরণ", "পুষ্টি", "হজম", "রক্ষা", "ছেড়ে", "ঝরান", "কমবে",
+      "চিরমুক্তি", "সেরা", "স্থায়ী", "স্থায়ী", "সুরক্ষা", "উপযোগী", "সতেজ", "ডিটক্স", "সমৃদ্ধ", "বুস্ট", "বুষ্ট", "সাপোর্ট", "কাটে", "বার্ন", "কিউর",
+      "ফ্রি", "নেই", "থাকবে", "থাকে", "আসবে", "চলে", "উৎপাদন", "ফলাফল", "পরিবর্তন", "বাঁচিয়ে", "মান", "পরীক্ষিত", "অর্গানিক", "হালাল", "দ্রুত", "শক্তি", "কার্যকারী", "তৈরী", "রিমুভ", "চ্যালেঞ্জ", "বাহির", "ভালো হয়", "ভালো হয়"]
+_EFFECT_EN = r"support|boost|help|improv|promot|maintain|reduc|natural|herbal|organic|safe|effective|free|no |cure|cured|proven|tested|gmp|certif|strong|loss|burn|fat|grow|relief|care|pure|satisfaction|instant|provides|enhanc|protect|trusted|100|for all"
+
+
+def has_effect_word(text: str) -> bool:
+    return any(w in text for w in _EFFECT_BN) or re.search(_EFFECT_EN, text, re.I) is not None
+
+
 # Text sources that need no OCR clean-up call (see GroundedExtractor).
 NO_CLEAN_PROVIDERS = {"vlm", "llm_vision", "gemini", "gold_transcript", "text"}
 
@@ -454,6 +497,10 @@ class GroundedExtractor:
         problems: dict[str, list[str]] = {}
         for i in issues:
             problems.setdefault(i.path, []).append(i.problem)
+        if getattr(self.llm, "local", False):
+            for n, c in enumerate(ex.claims):
+                if f"claims[{n}]" not in problems and not has_effect_word(c.text):
+                    problems[f"claims[{n}]"] = ["no effect, promise or quality word (symptom list, gift or slogan?)"]
         rejected = [RejectedItem(path=p, problems=v, item=_get(ex, p).model_dump(mode="json")) for p, v in problems.items()]
         final = merge_repeated_claims(_drop(ex, set(problems)))
         return ExtractionRun(self._to_schema(doc, final, rejected), cleaned.text, cleaned.edits, rounds)
