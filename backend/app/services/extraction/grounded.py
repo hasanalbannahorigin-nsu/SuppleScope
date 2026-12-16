@@ -136,6 +136,9 @@ Rules:
   an amount ("জিংক ১৫ মি.গ্রা.", "Vitamin C 500 mg", "অশ্বগন্ধা নির্যাস"), is an ingredient, never other_text.
 - Usage: one entry per dosing instruction; numbers for dose_amount and times_per_day; null when not written.
 - Warnings: cautions, contraindications, "consult a doctor", age limits.
+- Lists of problems or symptoms the buyer may have ("ক্লান্ত লাগে?", "দুর্বল হাড়", "চুল পড়া") are not claims;
+  put them in other_text. They become claims only when the ad says the product fixes them in the same line
+  ("চুল পড়া কমায়").
 - other_text: other printed text worth keeping that makes no claim about the product (price, offers, order
   phone, delivery, pack size such as "৩০ ক্যাপসুল", slogans such as "হেলদি থাকুন"). Ingredient lines do not go here."""
 
@@ -303,34 +306,66 @@ class ExtractionRun:
 
 # One worked example for small local models (added only when llm.local is True). A made-up ad, so nothing
 # in it can be copied into a real extraction: the grounding check rejects evidence that is not in the ad.
-EXAMPLE_AD = """ভিটা-জিংক প্লাস
+EXAMPLE_AD = """হাড়ে ব্যথা? সিঁড়ি ভাঙতে কষ্ট?
+কোমরে ব্যথা
+হাঁটুতে শব্দ
+ভিটা-জিংক
+প্লাস ক্যাপসুল
 রোগ প্রতিরোধ ক্ষমতা বাড়ায়
 হাড় ও দাঁত মজবুত করে
+প্রাকৃতিক উপায়ে
+শক্তি বাড়ায়
+১০০% হারবাল
+কোন সাইড ইফেক্ট নেই
+Supports bone and muscle health
 জিংক ১৫ মি.গ্রা.
-৬০ ট্যাবলেট
-দিনে ১টি ট্যাবলেট খাবারের পরে
+৬০ ক্যাপসুল
+দিনে ১টি ক্যাপসুল খাবারের পরে
+সুস্থ থাকুন সবসময়
 অর্ডার করতে কল করুন"""
+
+
+def _c(text, en, kind, target, target_en, evidence, qualifiers=()):
+    return {"text": text, "text_en": en, "claim_type": kind, "target": target, "target_en": target_en,
+            "qualifiers": list(qualifiers), "negated": False, "evidence": evidence}
+
+
 EXAMPLE_OUT = {
-    "product_name": {"value": "ভিটা-জিংক প্লাস", "evidence": "ভিটা-জিংক প্লাস"},
+    "product_name": {"value": "ভিটা-জিংক প্লাস ক্যাপসুল", "evidence": "ভিটা-জিংক\nপ্লাস ক্যাপসুল"},
     "brand": None,
     "manufacturer": {"name": None, "address": None, "phone": None, "website": None},
     "ingredients": [{"name": "জিংক", "name_en": "zinc", "amount": "১৫ মি.গ্রা.", "evidence": "জিংক ১৫ মি.গ্রা."}],
     "claims": [
-        {"text": "রোগ প্রতিরোধ ক্ষমতা বাড়ায়", "text_en": "Boosts immunity", "claim_type": "IMPROVEMENT",
-         "target": "রোগ প্রতিরোধ ক্ষমতা", "target_en": "immunity", "qualifiers": [], "negated": False,
-         "evidence": "রোগ প্রতিরোধ ক্ষমতা বাড়ায়"},
-        {"text": "হাড় মজবুত করে", "text_en": "Strengthens bones", "claim_type": "IMPROVEMENT", "target": "হাড়",
-         "target_en": "bones", "qualifiers": [], "negated": False, "evidence": "হাড় ও দাঁত মজবুত করে"},
-        {"text": "দাঁত মজবুত করে", "text_en": "Strengthens teeth", "claim_type": "IMPROVEMENT", "target": "দাঁত",
-         "target_en": "teeth", "qualifiers": [], "negated": False, "evidence": "হাড় ও দাঁত মজবুত করে"},
+        _c("রোগ প্রতিরোধ ক্ষমতা বাড়ায়", "Boosts immunity", "IMPROVEMENT", "রোগ প্রতিরোধ ক্ষমতা", "immunity",
+           "রোগ প্রতিরোধ ক্ষমতা বাড়ায়"),
+        _c("হাড় মজবুত করে", "Strengthens bones", "IMPROVEMENT", "হাড়", "bones", "হাড় ও দাঁত মজবুত করে"),
+        _c("দাঁত মজবুত করে", "Strengthens teeth", "IMPROVEMENT", "দাঁত", "teeth", "হাড় ও দাঁত মজবুত করে"),
+        _c("প্রাকৃতিক উপায়ে শক্তি বাড়ায়", "Increases energy naturally", "IMPROVEMENT", "শক্তি", "energy",
+           "প্রাকৃতিক উপায়ে\nশক্তি বাড়ায়"),
+        _c("১০০% হারবাল", "100% herbal", "SAFETY", None, None, "১০০% হারবাল", ["১০০%"]),
+        _c("কোন সাইড ইফেক্ট নেই", "No side effects", "SAFETY", None, None, "কোন সাইড ইফেক্ট নেই"),
+        _c("Supports bone health", "Supports bone health", "IMPROVEMENT", "bone", "bone",
+           "Supports bone and muscle health"),
+        _c("Supports muscle health", "Supports muscle health", "IMPROVEMENT", "muscle", "muscle",
+           "Supports bone and muscle health"),
     ],
-    "usage": [{"dose_amount": 1, "dose_unit": "ট্যাবলেট", "times_per_day": 1, "timing": "খাবারের পরে",
-               "duration": None, "population": None, "evidence": "দিনে ১টি ট্যাবলেট খাবারের পরে"}],
+    "usage": [{"dose_amount": 1, "dose_unit": "ক্যাপসুল", "times_per_day": 1, "timing": "খাবারের পরে",
+               "duration": None, "population": None, "evidence": "দিনে ১টি ক্যাপসুল খাবারের পরে"}],
     "warnings": [],
-    "other_text": [{"value": "৬০ ট্যাবলেট", "evidence": "৬০ ট্যাবলেট"},
+    "other_text": [{"value": "হাড়ে ব্যথা? সিঁড়ি ভাঙতে কষ্ট?", "evidence": "হাড়ে ব্যথা? সিঁড়ি ভাঙতে কষ্ট?"},
+                   {"value": "কোমরে ব্যথা", "evidence": "কোমরে ব্যথা"},
+                   {"value": "হাঁটুতে শব্দ", "evidence": "হাঁটুতে শব্দ"},
+                   {"value": "৬০ ক্যাপসুল", "evidence": "৬০ ক্যাপসুল"},
+                   {"value": "সুস্থ থাকুন সবসময়", "evidence": "সুস্থ থাকুন সবসময়"},
                    {"value": "অর্ডার করতে কল করুন", "evidence": "অর্ডার করতে কল করুন"}],
     "unreadable": [],
 }
+
+EXAMPLE_NOTES = """Notes on the example: the product name is printed over two lines, so its evidence covers both. The
+problem lines at the top (pains the buyer may have) are not claims; they go to other_text. A claim printed over two
+lines ("প্রাকৃতিক উপায়ে" + "শক্তি বাড়ায়") is one claim whose evidence covers both lines. "১০০% হারবাল" and
+"কোন সাইড ইফেক্ট নেই" are SAFETY claims. The English line is split into one claim per target. A slogan
+("সুস্থ থাকুন সবসময়") is other_text."""
 
 
 def extract_prompt(text: str, local: bool) -> str:
@@ -338,7 +373,8 @@ def extract_prompt(text: str, local: bool) -> str:
     if not local:
         return ad
     shot = json.dumps(EXAMPLE_OUT, ensure_ascii=False)
-    return (f"Worked example (a different ad):\n<ad_text>\n{EXAMPLE_AD}\n</ad_text>\nAnswer: {shot}\n\n"
+    return (f"Worked example (a different ad):\n<ad_text>\n{EXAMPLE_AD}\n</ad_text>\nAnswer: {shot}\n"
+            f"{EXAMPLE_NOTES}\n\n"
             f"Now the real ad. Extract from this text only:\n{ad}")
 
 
