@@ -86,14 +86,16 @@ OCR_PRIMARY_PROVIDER=vlm
 VLM_MODEL=qwen3-vl:4b-instruct
 LLM_PROVIDER=ollama
 LLM_BASE_URL=http://localhost:11434
-LLM_MODEL=qwen3-vl:4b-instruct
+LLM_MODEL=qwen3:4b-instruct-2507-q4_K_M
 LLM_NUM_CTX=8192
 LLM_TIMEOUT_SECONDS=300
 LLM_MIN_SECONDS_BETWEEN_CALLS=0
 ```
 
-With `LLM_PROVIDER=ollama` the app calls Ollama's own `/api/chat`: thinking off, each reply held to the
-Pydantic JSON schema (`format`), and the context window set by `LLM_NUM_CTX` (the OpenAI-style `/v1` route
+With `LLM_PROVIDER=ollama` the app calls Ollama's own `/api/chat`: thinking off, a short JSON shape in the
+prompt instead of the full schema, one worked example for ad extraction, no constrained decoding by default
+(`LLM_JSON_FORMAT=none`; Ollama's JSON grammar made Qwen3 garble য় and return empty objects), য়/ড়/ঢ় sent as
+letter + nukta, and the context window set by `LLM_NUM_CTX` (the OpenAI-style `/v1` route
 keeps Ollama's small default and silently cuts long prompts; the app prints a warning when a prompt fills the
 window). Reader and text model share one model and one window size, so Ollama keeps a single copy in GPU memory.
 On a 6 GB GPU a 4B model with 8192 tokens fits; Gemma 4 E4B (about 6.6 GB on Ollama) spills to the CPU.

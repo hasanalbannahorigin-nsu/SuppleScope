@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # Context window for a local Ollama model (prompt + reply, in tokens). Ollama's own default is small and
     # cuts long prompts without saying so. 8192 fits a 4B model on a 6 GB GPU; raise it if a warning says so.
     llm_num_ctx: int = 8192
+    # Local Ollama only: reply length cap, and none | json | schema for Ollama's constrained JSON decoding
+    # (none is best for Bangla with Qwen3: the grammar garbled letters and gave empty objects).
+    llm_max_tokens: int = 4096
+    llm_json_format: str = "none"
 
     web_search_provider: str = "merged"  # duckduckgo | tavily | merged
     tavily_api_key: str = ""

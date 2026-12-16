@@ -40,23 +40,34 @@ def test_uses_ollama():
     assert not uses_ollama("gemini", "http://localhost:11434")
 
 
-def test_schema_sent_as_format_and_think_off():
-    http = FakeHttp([ok('{"name": "জিংক", "count": 2}')])
+def test_default_no_grammar_shape_in_prompt_nukta_split():
+    http = FakeHttp([ok('{"name": "সিজিয়াম", "count": 2}')])
     client = OllamaChatClient(base_url="http://localhost:11434/v1", num_ctx=8192, http=http)
-    llm = OpenAICompatibleLlm(api_key="ollama", base_url="", model="qwen3-vl:4b-instruct", client=client)
-    out = llm.parse("sys", "user", Item)
-    assert out.name == "জিংক" and out.count == 2
+    llm = OpenAICompatibleLlm(api_key="ollama", base_url="", model="qwen3:4b-instruct-2507", client=client)
+    assert llm.local
+    out = llm.parse("sys", "ডায়বিডেক্স", Item)
+    assert out.name == "সিজি\u09dfাম" and out.count == 2  # reply joined back to the single code point
     body = http.bodies[0]
     assert http.urls[0] == "http://localhost:11434/api/chat"
-    assert body["think"] is False and body["stream"] is False
-    assert body["format"]["properties"]["count"]["type"] == "integer"
-    assert body["options"]["num_ctx"] == 8192
+    assert body["think"] is False and "format" not in body
+    assert body["options"]["num_ctx"] == 8192 and body["options"]["num_predict"] == 4096
+    user = body["messages"][1]["content"]
+    assert "\u09df" not in user and "\u09af\u09bc" in user
+    assert '{"name": "...", "count": 0}' in user and "JSON schema" not in user
+
+
+def test_schema_format_when_asked():
+    http = FakeHttp([ok('{"name": "a", "count": 1}')])
+    llm = OpenAICompatibleLlm(api_key="x", base_url="", model="m", client=OllamaChatClient(
+        base_url="http://localhost:11434", json_format="schema", http=http))
+    llm.parse("s", "u", Item)
+    assert http.bodies[0]["format"]["properties"]["count"]["type"] == "integer"
 
 
 def test_schema_refused_falls_back_to_json_mode():
     http = FakeHttp([FakeResp(500, text="failed to load grammar"), ok('{"name": "a", "count": 1}')])
     llm = OpenAICompatibleLlm(api_key="x", base_url="", model="m",
-                              client=OllamaChatClient(base_url="http://localhost:11434", http=http))
+                              client=OllamaChatClient(base_url="http://localhost:11434", json_format="schema", http=http))
     assert llm.parse("s", "u", Item).count == 1
     assert http.bodies[1]["format"] == "json"
 
@@ -99,3 +110,11 @@ def test_clean_up_call_only_for_character_ocr():
     assert not ex._wants_clean(ocr_document_from_text("a", "লেখা", provider="vlm"))
     assert ex._wants_clean(ocr_document_from_text("a", "লেখা", provider="tesseract"))
     assert not GroundedExtractor(llm=None, clean=False)._wants_clean(ocr_document_from_text("a", "x", provider="tesseract"))
+
+
+def test_extract_prompt_example_only_for_local():
+    from app.services.extraction.grounded import EXAMPLE_AD, extract_prompt
+
+    assert EXAMPLE_AD not in extract_prompt("লেখা", local=False)
+    local = extract_prompt("লেখা", local=True)
+    assert EXAMPLE_AD in local and local.rstrip().endswith("লেখা\n</ad_text>")

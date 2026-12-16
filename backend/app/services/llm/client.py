@@ -53,6 +53,50 @@ def daily_quota_message(text: str, model: str = "") -> str | None:
     return msg + ". Try again then, or set another LLM_MODEL in .env."
 
 
+# Bangla য় ড় ঢ় have single code points (U+09DF, U+09DC, U+09DD) that the app uses after normalising, but
+# small local models (Qwen3 on Ollama) mostly saw the two-code-point form (letter + nukta) in training and
+# garble the single ones ("ডা<tool_call>বিডেক্স", "সহাfoundland"). Send the two-point form, turn replies back.
+_NUKTA_SPLIT = {"\u09df": "\u09af\u09bc", "\u09dc": "\u09a1\u09bc", "\u09dd": "\u09a2\u09bc"}
+
+
+def split_nukta(text: str) -> str:
+    for one, two in _NUKTA_SPLIT.items():
+        text = text.replace(one, two)
+    return text
+
+
+def join_nukta(text: str) -> str:
+    for one, two in _NUKTA_SPLIT.items():
+        text = text.replace(two, one)
+    return text
+
+
+def json_shape(schema: dict) -> str:
+    """A short JSON example of the schema's shape, for small models that get lost in a full JSON schema."""
+    defs = schema.get("$defs", {})
+
+    def walk(node: dict, depth: int = 0):
+        if "$ref" in node:
+            return walk(defs[node["$ref"].split("/")[-1]], depth)
+        if "anyOf" in node:
+            options = [o for o in node["anyOf"] if o.get("type") != "null"]
+            return walk(options[0], depth) if options else None
+        if "enum" in node:
+            return "|".join(map(str, node["enum"]))
+        kind = node.get("type")
+        if kind == "object" and depth < 6:
+            return {k: walk(v, depth + 1) for k, v in node.get("properties", {}).items()}
+        if kind == "array":
+            return [walk(node.get("items", {}), depth + 1)]
+        if kind in ("integer", "number"):
+            return 0
+        if kind == "boolean":
+            return False
+        return "..."
+
+    return json.dumps(walk(schema), ensure_ascii=False)
+
+
 class CallCounter(Protocol):
     def charge_llm(self) -> None: ...
 
@@ -185,11 +229,16 @@ class OllamaChatClient:
     Enable with LLM_PROVIDER=ollama, or just point LLM_BASE_URL at port 11434.
     """
 
-    def __init__(self, *, base_url: str, timeout: float = 300.0, num_ctx: int = 8192, http=None) -> None:
+    def __init__(self, *, base_url: str, timeout: float = 300.0, num_ctx: int = 8192, max_tokens: int = 4096,
+                 json_format: str = "none", http=None) -> None:
         import httpx
 
         self.root = re.sub(r"/v1/?$", "", base_url.rstrip("/"))
-        self.num_ctx = num_ctx
+        self.num_ctx, self.max_tokens = num_ctx, max_tokens
+        # none (default): no constrained decoding. Ollama's JSON grammar (format=json or a schema) made
+        # Qwen3 garble Bangla letters and often return an all-empty object; a plain reply plus validation and
+        # one correction round works better. json | schema turn the grammar back on.
+        self.json_format = json_format
         self.http = http or httpx.Client(timeout=timeout)
         self.chat = self
         self.completions = self
@@ -199,14 +248,14 @@ class OllamaChatClient:
     def _message(m: dict) -> dict:
         content = m["content"]
         if isinstance(content, str):
-            return {"role": m["role"], "content": content}
+            return {"role": m["role"], "content": split_nukta(content)}
         text, images = [], []
         for item in content:
             if item.get("type") == "image_url":
                 images.append(item["image_url"]["url"].split(",", 1)[1])
             else:
                 text.append(item.get("text", ""))
-        out = {"role": m["role"], "content": "\n".join(text)}
+        out = {"role": m["role"], "content": split_nukta("\n".join(text))}
         if images:
             out["images"] = images
         return out
@@ -224,11 +273,11 @@ class OllamaChatClient:
         body: dict = {
             "model": model, "stream": False, "think": False,
             "messages": [self._message(m) for m in messages],
-            "options": {"temperature": temperature, "num_ctx": self.num_ctx},
+            "options": {"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": self.max_tokens},
         }
-        if json_schema is not None and self.schema_ok:
+        if self.json_format == "schema" and json_schema is not None and self.schema_ok:
             body["format"] = json_schema
-        elif response_format and response_format.get("type") == "json_object":
+        elif self.json_format in ("json", "schema"):
             body["format"] = "json"
         r = self._post(body)
         if r.status_code == 400 and "think" in r.text.lower():  # a model without a thinking switch
@@ -248,7 +297,9 @@ class OllamaChatClient:
         if used >= self.num_ctx - 64:
             logger.warning("prompt filled the %s-token context; Ollama cut it. Raise LLM_NUM_CTX.", self.num_ctx)
             print(f"   warning: prompt filled the {self.num_ctx}-token window and was cut; raise LLM_NUM_CTX", flush=True)
-        return _Reply((data.get("message") or {}).get("content") or "")
+        if data.get("done_reason") == "length":
+            print(f"   warning: reply hit the {self.max_tokens}-token limit (LLM_MAX_TOKENS) and was cut", flush=True)
+        return _Reply(join_nukta((data.get("message") or {}).get("content") or ""))
 
 
 class OpenAICompatibleLlm:
@@ -262,6 +313,11 @@ class OpenAICompatibleLlm:
 
             client = openai.OpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=max_retries)
         self.client = client
+
+    @property
+    def local(self) -> bool:
+        """True for a small model on this computer (Ollama); callers may add worked examples to prompts."""
+        return isinstance(self.client, OllamaChatClient)
 
     def _wait(self) -> None:
         gap = time.monotonic() - self._last
@@ -306,8 +362,13 @@ class OpenAICompatibleLlm:
     def _parse(self, system: str, user: str, schema: type[T], *, counter: CallCounter | None = None,
                image: Path | None = None) -> T:
         schema_dict = schema.model_json_schema()
-        schema_json = json.dumps(schema_dict, ensure_ascii=False)
-        text = f"{user}\n\nReply with ONE JSON object only, matching this JSON schema:\n{schema_json}"
+        if isinstance(self.client, OllamaChatClient):  # small local model: a short example shape, not the schema
+            text = (f"{user}\n\nReply with ONE JSON object only, in exactly this shape (fill in the values; use "
+                    f"null or [] when the text has nothing for a field; repeat list items as needed):\n"
+                    f"{json_shape(schema_dict)}")
+        else:
+            text = (f"{user}\n\nReply with ONE JSON object only, matching this JSON schema:\n"
+                    f"{json.dumps(schema_dict, ensure_ascii=False)}")
         first = [{"type": "text", "text": text}, image_part(image)] if image is not None else text
         messages = [{"role": "system", "content": system}, {"role": "user", "content": first}]
         for attempt in range(2):
@@ -340,7 +401,8 @@ def llm_from_settings() -> OpenAICompatibleLlm | None:
     if not s.effective_llm_key and not local:
         return None
     if local:
-        client = OllamaChatClient(base_url=s.llm_base_url, timeout=s.llm_timeout_seconds, num_ctx=s.llm_num_ctx)
+        client = OllamaChatClient(base_url=s.llm_base_url, timeout=s.llm_timeout_seconds, num_ctx=s.llm_num_ctx,
+                                  max_tokens=s.llm_max_tokens, json_format=s.llm_json_format)
     elif s.llm_provider.lower() == "gemini":
         client = GeminiNativeClient(api_key=s.effective_llm_key, timeout=s.llm_timeout_seconds,
                                     max_retries=s.research_max_retries_per_call)

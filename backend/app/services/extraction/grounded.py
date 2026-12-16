@@ -301,6 +301,47 @@ class ExtractionRun:
     repair_rounds: int = 0
 
 
+# One worked example for small local models (added only when llm.local is True). A made-up ad, so nothing
+# in it can be copied into a real extraction: the grounding check rejects evidence that is not in the ad.
+EXAMPLE_AD = """ভিটা-জিংক প্লাস
+রোগ প্রতিরোধ ক্ষমতা বাড়ায়
+হাড় ও দাঁত মজবুত করে
+জিংক ১৫ মি.গ্রা.
+৬০ ট্যাবলেট
+দিনে ১টি ট্যাবলেট খাবারের পরে
+অর্ডার করতে কল করুন"""
+EXAMPLE_OUT = {
+    "product_name": {"value": "ভিটা-জিংক প্লাস", "evidence": "ভিটা-জিংক প্লাস"},
+    "brand": None,
+    "manufacturer": {"name": None, "address": None, "phone": None, "website": None},
+    "ingredients": [{"name": "জিংক", "name_en": "zinc", "amount": "১৫ মি.গ্রা.", "evidence": "জিংক ১৫ মি.গ্রা."}],
+    "claims": [
+        {"text": "রোগ প্রতিরোধ ক্ষমতা বাড়ায়", "text_en": "Boosts immunity", "claim_type": "IMPROVEMENT",
+         "target": "রোগ প্রতিরোধ ক্ষমতা", "target_en": "immunity", "qualifiers": [], "negated": False,
+         "evidence": "রোগ প্রতিরোধ ক্ষমতা বাড়ায়"},
+        {"text": "হাড় মজবুত করে", "text_en": "Strengthens bones", "claim_type": "IMPROVEMENT", "target": "হাড়",
+         "target_en": "bones", "qualifiers": [], "negated": False, "evidence": "হাড় ও দাঁত মজবুত করে"},
+        {"text": "দাঁত মজবুত করে", "text_en": "Strengthens teeth", "claim_type": "IMPROVEMENT", "target": "দাঁত",
+         "target_en": "teeth", "qualifiers": [], "negated": False, "evidence": "হাড় ও দাঁত মজবুত করে"},
+    ],
+    "usage": [{"dose_amount": 1, "dose_unit": "ট্যাবলেট", "times_per_day": 1, "timing": "খাবারের পরে",
+               "duration": None, "population": None, "evidence": "দিনে ১টি ট্যাবলেট খাবারের পরে"}],
+    "warnings": [],
+    "other_text": [{"value": "৬০ ট্যাবলেট", "evidence": "৬০ ট্যাবলেট"},
+                   {"value": "অর্ডার করতে কল করুন", "evidence": "অর্ডার করতে কল করুন"}],
+    "unreadable": [],
+}
+
+
+def extract_prompt(text: str, local: bool) -> str:
+    ad = f"<ad_text>\n{text}\n</ad_text>"
+    if not local:
+        return ad
+    shot = json.dumps(EXAMPLE_OUT, ensure_ascii=False)
+    return (f"Worked example (a different ad):\n<ad_text>\n{EXAMPLE_AD}\n</ad_text>\nAnswer: {shot}\n\n"
+            f"Now the real ad. Extract from this text only:\n{ad}")
+
+
 # Text sources that need no OCR clean-up call (see GroundedExtractor).
 NO_CLEAN_PROVIDERS = {"vlm", "llm_vision", "gemini", "gold_transcript", "text"}
 
@@ -329,7 +370,8 @@ class GroundedExtractor:
         if not raw.strip():
             return ExtractionRun(AdExtraction(ad_id=doc.ad_id, extractor=self._info()), raw)
         cleaned = self._clean(raw) if self._wants_clean(doc) else _Cleaned(text=raw)
-        ex = self.llm.parse(EXTRACT_SYSTEM, f"<ad_text>\n{cleaned.text}\n</ad_text>", _Extraction)
+        ex = self.llm.parse(EXTRACT_SYSTEM, extract_prompt(cleaned.text, getattr(self.llm, "local", False)),
+                            _Extraction)
         issues = check_grounding(ex, cleaned.text, raw)
         rounds = 0
         while issues and rounds < self.max_repairs:
