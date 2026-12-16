@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from rapidfuzz import fuzz
 
 from app.schemas.research.ad_extraction import (
@@ -44,9 +44,24 @@ class _Cleaned(BaseModel):
     edits: list[str] = Field(default_factory=list, description="Each correction as 'wrong -> right'")
 
 
+def _fill_evidence(data, text_key: str):
+    """Small local models sometimes give a bare string for an object, or leave evidence empty. Accept both:
+    the grounding check still verifies that the (filled-in) evidence is really in the ad."""
+    if isinstance(data, str):
+        return {text_key: data, "evidence": data}
+    if isinstance(data, dict) and not (data.get("evidence") or "").strip() and data.get(text_key):
+        return {**data, "evidence": data[text_key]}
+    return data
+
+
 class _Field(BaseModel):
     value: str
     evidence: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data):
+        return _fill_evidence(data, "value")
 
 
 class _Ingredient(BaseModel):
@@ -54,6 +69,11 @@ class _Ingredient(BaseModel):
     name_en: Optional[str] = Field(None, description="English name for searching, e.g. 'liquorice (Glycyrrhiza glabra)'")
     amount: Optional[str] = Field(None, description="Amount with unit, only if written in the ad")
     evidence: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data):
+        return _fill_evidence(data, "name")
 
 
 class _Claim(BaseModel):
@@ -65,6 +85,11 @@ class _Claim(BaseModel):
     qualifiers: list[str] = Field(default_factory=list)
     negated: bool = False
     evidence: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lenient(cls, data):
+        return _fill_evidence(data, "text")
 
 
 class _Usage(BaseModel):
@@ -318,6 +343,8 @@ EXAMPLE_AD = """হাড়ে ব্যথা? সিঁড়ি ভাঙত
 ১০০% হারবাল
 কোন সাইড ইফেক্ট নেই
 Supports bone and muscle health
+নিয়মিত খেলে হজম ভালো হয়, ঘুম ভালো হয় এবং
+মন সতেজ থাকে।
 জিংক ১৫ মি.গ্রা.
 ৬০ ক্যাপসুল
 দিনে ১টি ক্যাপসুল খাবারের পরে
@@ -348,6 +375,10 @@ EXAMPLE_OUT = {
            "Supports bone and muscle health"),
         _c("Supports muscle health", "Supports muscle health", "IMPROVEMENT", "muscle", "muscle",
            "Supports bone and muscle health"),
+        _c("হজম ভালো হয়", "Improves digestion", "IMPROVEMENT", "হজম", "digestion",
+           "নিয়মিত খেলে হজম ভালো হয়"),
+        _c("ঘুম ভালো হয়", "Improves sleep", "IMPROVEMENT", "ঘুম", "sleep", "ঘুম ভালো হয়"),
+        _c("মন সতেজ থাকে", "Keeps the mind fresh", "IMPROVEMENT", "মন", "mind", "মন সতেজ থাকে"),
     ],
     "usage": [{"dose_amount": 1, "dose_unit": "ক্যাপসুল", "times_per_day": 1, "timing": "খাবারের পরে",
                "duration": None, "population": None, "evidence": "দিনে ১টি ক্যাপসুল খাবারের পরে"}],
@@ -364,7 +395,9 @@ EXAMPLE_OUT = {
 EXAMPLE_NOTES = """Notes on the example: the product name is printed over two lines, so its evidence covers both. The
 problem lines at the top (pains the buyer may have) are not claims; they go to other_text. A claim printed over two
 lines ("প্রাকৃতিক উপায়ে" + "শক্তি বাড়ায়") is one claim whose evidence covers both lines. "১০০% হারবাল" and
-"কোন সাইড ইফেক্ট নেই" are SAFETY claims. The English line is split into one claim per target. A slogan
+"কোন সাইড ইফেক্ট নেই" are SAFETY claims. The English line is split into one claim per target.
+A sentence that names several effects ("হজম ভালো হয়, ঘুম ভালো হয় এবং মন সতেজ থাকে") gives one claim per effect, even
+inside a long paragraph. A slogan
 ("সুস্থ থাকুন সবসময়") is other_text."""
 
 
