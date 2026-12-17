@@ -189,7 +189,7 @@ def score_research(d: ResearchDossierV2, rg: dict) -> dict:
         "chosen": chosen.name if chosen else None,
         "candidates": len(ident.candidates),
         "composition_status": comp.status.value,
-        "ingredients_found": [i.name for i in comp.ingredients],
+        "ingredients_found": [i.name + (" (hidden drug, regulator)" if i.found_by_regulator else "") for i in comp.ingredients],
         "official_website": d.product.brand_manufacturer.official_website,
         "findings_total": len(d.findings),
         "findings_rejected": len(d.findings) - len(kept),

@@ -516,7 +516,10 @@ class ProductPhase:
 
         # composition: best-ranked page group that lists ingredients
         comp_status, composed, label_sources = ResearchStatus.NOT_FOUND, [], []
-        ranked = [p for p in pages if ing_by_page[p.source_id]]
+        # A regulator notice that lists an ingredient (FDA "contains hidden drug") is not the label: keep those
+        # apart and add them afterwards, flagged found_by_regulator, so they are researched but never read as declared.
+        ranked = [p for p in pages if ing_by_page[p.source_id] and p.page_kind != SourceType.REGULATORY]
+        regulator_pages = [p for p in pages if ing_by_page[p.source_id] and p.page_kind == SourceType.REGULATORY]
         if ranked:
             top_rank = SOURCE_RANK[ranked[0].page_kind]
             top = [p for p in ranked if SOURCE_RANK[p.page_kind] == top_rank]
@@ -549,6 +552,27 @@ class ProductPhase:
             comp_status = ResearchStatus.FOUND if primary.page_kind in OFFICIAL else ResearchStatus.PARTIAL
             if any(c.topic == "ingredient list" for c in self.s.conflicts):
                 self.s.uncertainties.append("Sources disagree on the ingredient list; see conflicts.")
+        hidden: list[str] = []
+        for p in regulator_pages:
+            for fid in ing_by_page[p.source_id]:
+                f = self.s.findings[fid]
+                same = next((ci for ci in composed if similarity(ci.name, f.value) >= 0.9), None)
+                if same:
+                    same.finding_ids.append(fid)
+                    continue
+                amount, unit, per = self.ing_meta.get(fid, (None, None, None))
+                composed.append(ComposedIngredient(
+                    ingredient_id=f"ing_{len(composed) + 1:02d}", name=f.value, amount=amount, unit=unit, per=per,
+                    information_class=f.information_class.value, finding_ids=[fid],
+                    ad_mention_id=self._ad_mention(f.value), found_by_regulator=True,
+                ))
+                hidden.append(f.value)
+        if hidden:
+            self.s.uncertainties.append(
+                "A regulator reports finding " + ", ".join(dict.fromkeys(hidden)) + " in this product; it is not a "
+                "declared label ingredient (hidden or undeclared drug).")
+            if comp_status == ResearchStatus.NOT_FOUND:
+                comp_status = ResearchStatus.PARTIAL
         if not composed and self.identity and self.identity.status == IdentityStatus.IDENTITY_UNCERTAIN:
             comp_status = ResearchStatus.IDENTITY_UNCERTAIN
 
@@ -604,6 +628,11 @@ class ProductPhase:
                 out.append(Discrepancy(kind=DiscrepancyKind.INGREDIENT_IN_AD_NOT_IN_OFFICIAL, ad_ref=f"ingredients[{i.mention_id}]",
                                        description=f"The ad names '{i.name_original}', which is not in the {src} ingredient list found."))
         for c in comp.ingredients:
+            if c.found_by_regulator and not c.ad_mention_id:
+                out.append(Discrepancy(kind=DiscrepancyKind.INGREDIENT_IN_OFFICIAL_NOT_IN_AD, finding_ids=c.finding_ids,
+                                       description=f"A regulator reports '{c.name}' in this product (not declared); "
+                                                   "the ad does not mention it."))
+                continue
             if not c.ad_mention_id and self.ad.ingredients:
                 out.append(Discrepancy(kind=DiscrepancyKind.INGREDIENT_IN_OFFICIAL_NOT_IN_AD, finding_ids=c.finding_ids,
                                        description=f"'{c.name}' is in the {src} ingredient list but not named in the ad."))

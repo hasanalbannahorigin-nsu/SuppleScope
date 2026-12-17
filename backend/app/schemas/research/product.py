@@ -68,6 +68,8 @@ class ComposedIngredient(Strict):
     information_class: str = Field(description="InformationClass of the best finding for this ingredient")
     finding_ids: list[str]
     ad_mention_id: str | None = Field(None, description="AdIngredient.mention_id if the ad also shows it")
+    found_by_regulator: bool = Field(False, description="Not a declared label ingredient: a drug or substance a regulator "
+                                     "reports finding in the product (e.g. an FDA hidden-ingredient notice)")
 
 
 class Composition(Strict):
